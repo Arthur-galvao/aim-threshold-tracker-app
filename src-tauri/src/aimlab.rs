@@ -40,6 +40,9 @@ pub fn aimlab_play_key(play_id: &str) -> String {
 /// `(primary_source_file, aliases)` for a SQLite/replay run: the playId key
 /// when a playId is present, otherwise the legacy key; the legacy key is
 /// always listed as an alias when it is not the primary.
+/// Kept as the single-variant form; production call sites use
+/// `aimlab_source_keys_with_variants` so every legacy name variant aliases.
+#[allow(dead_code)]
 pub fn aimlab_source_keys(
     scenario: &str,
     score: f64,
@@ -50,6 +53,41 @@ pub fn aimlab_source_keys(
     match play_id.map(str::trim).filter(|p| !p.is_empty()) {
         Some(pid) => (aimlab_play_key(pid), vec![legacy]),
         None => (legacy, Vec::new()),
+    }
+}
+
+/// Like `aimlab_source_keys`, but the legacy alias set covers every name
+/// variant an old SQLite import may have used for the same run: the
+/// workshop-resolved name, the legacy cleaned name (empty map) and the raw
+/// task name (the three `sf_*` variants in `load_sqlite_sens_and_name_lookup`).
+/// `variant_names[0]` is the current/resolved name. Empty names are skipped
+/// and duplicates removed, preserving first-seen order.
+pub fn aimlab_source_keys_with_variants(
+    variant_names: &[&str],
+    score: f64,
+    create_date: &str,
+    play_id: Option<&str>,
+) -> (String, Vec<String>) {
+    let names: Vec<&str> = variant_names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let first = names.first().copied().unwrap_or("");
+    let mut aliases: Vec<String> = Vec::new();
+    for name in &names {
+        let key = aimlab_legacy_key(name, score, create_date);
+        if !aliases.contains(&key) {
+            aliases.push(key);
+        }
+    }
+    match play_id.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pid) => (aimlab_play_key(pid), aliases),
+        None => {
+            let primary = aimlab_legacy_key(first, score, create_date);
+            aliases.retain(|a| *a != primary);
+            (primary, aliases)
+        }
     }
 }
 
@@ -444,8 +482,14 @@ pub fn parse_aimlab_replay_file(
         .and_then(|s| s.to_str())
         .map(str::to_string)
         .filter(|s| !s.trim().is_empty());
-    let (source_file, source_file_aliases) =
-        aimlab_source_keys(&scenario, score, &raw_dt, json_play_id.as_deref().or(file_play_id.as_deref()));
+    let legacy_from_raw_name = clean_aimlab_task_name(raw_task_name, &HashMap::new());
+    let legacy_from_raw_id = clean_aimlab_task_name(raw_task_id, &HashMap::new());
+    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+        &[&scenario, raw_task_name, &legacy_from_raw_name, &legacy_from_raw_id],
+        score,
+        &raw_dt,
+        json_play_id.as_deref().or(file_play_id.as_deref()),
+    );
 
     Some(KovaakRun {
         scenario,
@@ -1071,8 +1115,9 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
                         fov = default_fov;
                     }
 
-                    let (source_file, source_file_aliases) = aimlab_source_keys(
-                        &cleaned_task_name,
+                    let legacy_name = clean_aimlab_task_name(&raw_task_name, &HashMap::new());
+                    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+                        &[&cleaned_task_name, &legacy_name, &raw_task_name],
                         score,
                         &create_date,
                         play_id.as_deref(),
@@ -1111,8 +1156,13 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
                     let create_date: String = row.get(2)?;
                     // No playId selected in this fallback query: the legacy
                     // key stays primary (it is what existing runs are stored under).
-                    let (source_file, source_file_aliases) =
-                        aimlab_source_keys(&cleaned_task_name, score, &create_date, None);
+                    let legacy_name = clean_aimlab_task_name(&raw_task_name, &HashMap::new());
+                    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+                        &[&cleaned_task_name, &legacy_name, &raw_task_name],
+                        score,
+                        &create_date,
+                        None,
+                    );
                     Ok(KovaakRun {
                         scenario: cleaned_task_name,
                         score,
@@ -1434,6 +1484,33 @@ mod tests {
         // Blank playId counts as absent.
         let (primary, _) = aimlab_source_keys("VT Pasu", 1.0, "2026-01-01 00:00:00", Some("  "));
         assert!(primary.starts_with("AimLab_VT_Pasu_"));
+    }
+
+    #[test]
+    fn aimlab_source_keys_with_variants_covers_all_three_legacy_names() {
+        // Bug2b: resolved (workshop), legacy-cleaned (empty map) and raw names
+        // can all be the <name> in an old stored AimLab_<name>_<score>_<date> key.
+        let (primary, aliases) = aimlab_source_keys_with_variants(
+            &["VT Floating Dots", "VT Float", "CsLevel.VT Empyrean.VT Float.QZWM5U"],
+            1181.0,
+            "2026-06-13 21:06:40",
+            Some("play-123"),
+        );
+        assert_eq!(primary, "AimLab_play_play-123");
+        assert!(aliases.contains(&aimlab_legacy_key("VT Floating Dots", 1181.0, "2026-06-13 21:06:40")));
+        assert!(aliases.contains(&aimlab_legacy_key("VT Float", 1181.0, "2026-06-13 21:06:40")));
+        assert!(aliases.contains(&aimlab_legacy_key("CsLevel.VT Empyrean.VT Float.QZWM5U", 1181.0, "2026-06-13 21:06:40")));
+        assert_eq!(aliases.len(), 3);
+
+        // No playId: resolved legacy key is primary, other variants are aliases.
+        let (primary, aliases) = aimlab_source_keys_with_variants(
+            &["VT Float", "VT Float", "CsLevel.VT Empyrean.VT Float.QZWM5U"],
+            1181.0,
+            "2026-06-13 21:06:40",
+            None,
+        );
+        assert_eq!(primary, aimlab_legacy_key("VT Float", 1181.0, "2026-06-13 21:06:40"));
+        assert_eq!(aliases, vec![aimlab_legacy_key("CsLevel.VT Empyrean.VT Float.QZWM5U", 1181.0, "2026-06-13 21:06:40")]);
     }
 
     #[test]

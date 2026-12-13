@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -105,11 +106,27 @@ pub fn spawn(app: AppHandle, path: PathBuf) -> Result<WatcherHandle, String> {
     })
 }
 
-fn handle_event(app: &AppHandle, event: Event) {
-    if !matches!(event.kind, EventKind::Create(_)) {
-        return;
+/// Live-import acceptance for one path. `Create` keeps the existing behaviour
+/// for every file type. Central run files are written as `<runId>.json.tmp`
+/// then renamed to `<runId>.json`, which on Windows arrives as
+/// `Modify(Name(To))` (also `Both`/`Any`) rather than `Create`; those rename
+/// kinds are accepted for central run JSON paths only.
+fn event_accepted_for_path(kind: &EventKind, is_central_run: bool) -> bool {
+    if matches!(kind, EventKind::Create(_)) {
+        return true;
     }
+    is_central_run
+        && matches!(
+            kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any))
+        )
+}
+
+fn handle_event(app: &AppHandle, event: Event) {
     for path in event.paths {
+        if !event_accepted_for_path(&event.kind, crate::central_run::is_central_run_json(&path)) {
+            continue;
+        }
         if is_stats_csv(&path) {
             let app = app.clone();
             thread::spawn(move || {
@@ -515,6 +532,72 @@ mod tests {
             assert!(set.insert(id), "Colisão detectada na geração de IDs únicos");
         }
         assert_eq!(set.len(), 10_000);
+    }
+
+    #[test]
+    fn rename_modify_kinds_accepted_only_for_central_runs() {
+        let rename_to = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        let rename_both = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let rename_any = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        for kind in [&rename_to, &rename_both, &rename_any] {
+            assert!(event_accepted_for_path(kind, true), "{kind:?}");
+            assert!(!event_accepted_for_path(kind, false), "{kind:?} must stay rejected for csv/aimlab");
+        }
+        assert!(event_accepted_for_path(&EventKind::Create(notify::event::CreateKind::File), false));
+        assert!(event_accepted_for_path(&EventKind::Create(notify::event::CreateKind::File), true));
+        assert!(!event_accepted_for_path(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            true
+        ));
+        assert!(!event_accepted_for_path(
+            &EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            true
+        ));
+    }
+
+    #[test]
+    fn notify_watcher_sees_tmp_rename_for_central_run_json() {
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!(
+            "central-watcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = tx.send(event);
+            }
+        })
+        .expect("watcher");
+        watcher.watch(&dir, RecursiveMode::NonRecursive).expect("watch");
+
+        let tmp_path = dir.join("run-123.json.tmp");
+        let final_path = dir.join("run-123.json");
+        fs::write(&tmp_path, "{}").unwrap();
+        // Let the watcher register the .tmp create before the rename lands.
+        thread::sleep(Duration::from_millis(300));
+        fs::rename(&tmp_path, &final_path).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = false;
+        while Instant::now() < deadline && !accepted {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) => {
+                    accepted = event.paths.iter().any(|p| {
+                        p == &final_path
+                            && crate::central_run::is_central_run_file(p, &dir)
+                            && event_accepted_for_path(&event.kind, true)
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(accepted, "tmp+rename must produce an accepted event for the final .json path");
     }
 
     #[test]

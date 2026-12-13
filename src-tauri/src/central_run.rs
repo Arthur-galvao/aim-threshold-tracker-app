@@ -5,8 +5,10 @@
 //! The tracker's file sens is authoritative: no sens-ledger override and no
 //! randomizer roll is triggered by these runs.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -258,39 +260,68 @@ pub fn import_central_runs(app: AppHandle) -> Result<ImportStats, String> {
     Ok(stats)
 }
 
-/// Live path used by the watcher: parse (with brief retries for a file still
-/// being flushed) and record. Returns Ok(true) when a new run was recorded.
-pub fn process_new_central_run_file(app: &AppHandle, path: &Path) -> Result<bool, String> {
-    let state: State<AppState> = app.state();
+fn central_dedupe_key(path: &Path) -> String {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
+    format!("central_run_{file_name}")
+}
 
-    if !state.emitted.lock().unwrap().insert(format!("central_run_{file_name}")) {
+/// Core of the live path, split out so the dedupe/retry semantics are testable
+/// without an AppHandle. The key is claimed up front (so two concurrent events
+/// for the same file cannot import twice), but released on any failure —
+/// unreadable/unparseable file or a failed record — so a later event retries.
+/// It is only kept (marked done) after a successful record; a run that is
+/// already in the store (`record` returns Ok(false)) also counts as success.
+fn process_central_run_with<R>(
+    emitted: &Mutex<HashSet<String>>,
+    path: &Path,
+    record: impl FnOnce(&KovaakRun) -> Result<R, String>,
+) -> Result<bool, String>
+where
+    R: Into<bool>,
+{
+    let key = central_dedupe_key(path);
+    if !emitted.lock().unwrap().insert(key.clone()) {
         return Ok(false);
     }
 
-    let mut parsed: Option<KovaakRun> = None;
-    for attempt in 0..4 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+    let attempt = (|| -> Result<bool, String> {
+        let mut parsed: Option<KovaakRun> = None;
+        for attempt in 0..4 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if let Some(run) = parse_central_run_file(path) {
+                parsed = Some(run);
+                break;
+            }
         }
-        if let Some(run) = parse_central_run_file(path) {
-            parsed = Some(run);
-            break;
-        }
-    }
-    let run = match parsed {
-        Some(r) => r,
-        None => return Err(err_d("central_run_unreadable", path.display())),
-    };
+        let run = match parsed {
+            Some(r) => r,
+            None => return Err(err_d("central_run_unreadable", path.display())),
+        };
+        Ok(record(&run)?.into())
+    })();
 
-    // No sens-ledger roll: the file's sens is authoritative (see module docs).
-    match crate::data_commands::record_run(app, &run)? {
-        Some(_) => Ok(true),
-        None => Ok(false),
+    match attempt {
+        Ok(done) => Ok(done),
+        Err(e) => {
+            emitted.lock().unwrap().remove(&key);
+            Err(e)
+        }
     }
+}
+
+/// Live path used by the watcher: parse (with brief retries for a file still
+/// being flushed) and record. Returns Ok(true) when a new run was recorded.
+pub fn process_new_central_run_file(app: &AppHandle, path: &Path) -> Result<bool, String> {
+    let state: State<AppState> = app.state();
+    // No sens-ledger roll: the file's sens is authoritative (see module docs).
+    process_central_run_with(&state.emitted, path, |run| {
+        crate::data_commands::record_run(app, run).map(|o| o.is_some())
+    })
 }
 
 #[cfg(test)]
@@ -391,6 +422,49 @@ mod tests {
         let files = list_central_run_files(&dir);
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("a.json"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_parse_releases_dedupe_key_so_a_later_event_retries() {
+        // Bug3 reproduction: the dedupe key used to be kept even after a
+        // failed read/parse, so the run was never retried.
+        let dir = std::env::temp_dir().join(format!("central-runs-retry-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("11111111-2222-3333-4444-555555555555.json");
+        fs::write(&path, "not json yet").unwrap();
+
+        let emitted: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+        let recorded = std::sync::atomic::AtomicUsize::new(0);
+        let record = |_run: &KovaakRun| -> Result<bool, String> {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+
+        // 1st event: file unreadable -> Err, and the key must be released.
+        assert!(process_central_run_with(&emitted, &path, record).is_err());
+        assert!(emitted.lock().unwrap().is_empty(), "failed parse must not mark the run done");
+        assert_eq!(recorded.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // File lands complete; a later event retries and records exactly once.
+        fs::write(&path, SAMPLE).unwrap();
+        let record = |_run: &KovaakRun| -> Result<bool, String> {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+        assert!(process_central_run_with(&emitted, &path, record).unwrap());
+        assert_eq!(recorded.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A concurrent/duplicate event after success must not record again:
+        // the (kept) key short-circuits before parsing/recording.
+        let record = |_run: &KovaakRun| -> Result<bool, String> {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        };
+        assert!(!process_central_run_with(&emitted, &path, record).unwrap());
+        assert_eq!(recorded.load(std::sync::atomic::Ordering::SeqCst), 1, "same run must never be imported twice");
+
         let _ = fs::remove_dir_all(&dir);
     }
 
