@@ -323,15 +323,27 @@ pub struct RunOutcome {
     pub is_new_task: bool,
 }
 
+/// Sessions store local wall-clock time without an offset. Central run files
+/// carry UTC instants, so those are converted; other trainers already write local time.
+fn session_wall_time(run: &KovaakRun) -> String {
+    if run.scenario_key.is_some() {
+        if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(run.datetime.trim()) {
+            return instant.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string();
+        }
+    }
+    run.datetime.clone()
+}
+
 fn session_from_run(run: &KovaakRun) -> Session {
+    let wall_time = session_wall_time(run);
     Session {
         id: unique_id("sess"),
-        date: run.datetime.get(..10).unwrap_or("").to_string(),
+        date: wall_time.get(..10).unwrap_or("").to_string(),
         sens: run.sens,
         pb: run.score,
         threshold: 0.0,
         source_file: Some(run.source_file.clone()),
-        datetime: (run.datetime.len() >= 19).then(|| run.datetime[..19].to_string()),
+        datetime: wall_time.get(..19).map(str::to_string),
         game: (!run.game.is_empty()).then(|| run.game.clone()),
         fov: (run.fov > 0.0).then_some(run.fov),
         shots: run.stats.shots,
@@ -1286,6 +1298,30 @@ mod tests {
             completed: Some(true),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn central_run_instants_are_stored_as_local_wall_time() {
+        use chrono::TimeZone;
+        let mut data = AppData::default();
+        let mut run = central_run("A-D reversal, 1 tap", "strafe-ad-reversal", "openvaim", "id-tz");
+        run.datetime = "2026-12-13T01:30:00.500Z".into();
+        add_run(&mut data, &run).expect("recorded");
+        let expected = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 1, 30, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let session = &data.tasks[0].sessions[0];
+        assert_eq!(session.datetime.as_deref(), Some(expected.as_str()));
+        assert_eq!(session.date, expected[..10]);
+
+        // Other trainers already write local time: stored as is.
+        let mut other = central_run("KovaaK", "x", "kovaak", "id-k");
+        other.scenario_key = None;
+        other.datetime = "2026-12-13T01:30:00".into();
+        assert_eq!(session_wall_time(&other), "2026-12-13T01:30:00");
     }
 
     #[test]

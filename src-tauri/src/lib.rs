@@ -622,9 +622,13 @@ pub fn run() {
             }
 
             // central-aim-run v1: import at boot (folder created when missing);
-            // live files arrive through the watcher branch.
+            // the watcher starts first so a run finishing during the scan is not missed
+            // (both paths dedupe by runId).
             {
                 let handle = app.handle().clone();
+                if let Err(e) = watcher::spawn_central_runs(handle.clone()) {
+                    eprintln!("[central-run] watcher falhou: {e}");
+                }
                 std::thread::spawn(move || {
                     if let Err(e) = central_run::import_central_runs(handle) {
                         eprintln!("[central-run] boot import falhou: {e}");

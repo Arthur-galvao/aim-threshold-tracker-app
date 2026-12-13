@@ -66,16 +66,6 @@ pub fn spawn(app: AppHandle, path: PathBuf) -> Result<WatcherHandle, String> {
                 }
             }
 
-            // central-aim-run v1 folder (created when missing).
-            let central_runs_dir = crate::central_run::ensure_central_runs_dir();
-            if central_runs_dir != path
-                && central_runs_dir.exists()
-                && central_runs_dir.is_dir()
-                && watcher.watch(&central_runs_dir, RecursiveMode::NonRecursive).is_ok()
-            {
-                watched_any = true;
-            }
-
             if let Some(aimlab_replay_dir) = crate::aimlab::find_active_aimlab_replay_dir() {
                 if aimlab_replay_dir != path
                     && aimlab_replay_dir.exists()
@@ -104,6 +94,37 @@ pub fn spawn(app: AppHandle, path: PathBuf) -> Result<WatcherHandle, String> {
         shutdown,
         thread: Some(thread),
     })
+}
+
+/// Watches the openVaim runs folder for the whole life of the app, whatever the
+/// KovaaK's monitor toggle says: a finished round must always count.
+pub fn spawn_central_runs(app: AppHandle) -> Result<(), String> {
+    watch_folder(crate::central_run::ensure_central_runs_dir(), move |event| {
+        handle_event(&app, event)
+    })
+}
+
+fn watch_folder(dir: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if let Ok(event) = res {
+            let _ = tx.send(event);
+        }
+    })
+    .map_err(|e| err_d("watcher_create_failed", e))?;
+    watcher
+        .watch(&dir, RecursiveMode::NonRecursive)
+        .map_err(|e| err_d("watch_dir_failed", format!("{}: {e}", dir.display())))?;
+    thread::Builder::new()
+        .name("central-runs-watcher".into())
+        .spawn(move || {
+            let _watcher = watcher; // dropping it would stop the events
+            for event in rx {
+                on_event(event);
+            }
+        })
+        .map_err(|e| err_d("watcher_start_failed", e))?;
+    Ok(())
 }
 
 /// Live-import acceptance for one path. `Create` keeps the existing behaviour
@@ -553,6 +574,36 @@ mod tests {
             &EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
             true
         ));
+    }
+
+    #[test]
+    fn watch_folder_keeps_delivering_after_it_returns() {
+        let dir = std::env::temp_dir().join(format!("central-watch-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        watch_folder(dir.clone(), move |event| {
+            for path in &event.paths {
+                if event_accepted_for_path(&event.kind, true) {
+                    let _ = tx.send(path.clone());
+                }
+            }
+        })
+        .unwrap();
+        for name in ["a.json", "b.json"] {
+            let tmp = dir.join(format!("{name}.tmp"));
+            fs::write(&tmp, "{}").unwrap();
+            fs::rename(&tmp, dir.join(name)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let path = rx.recv_timeout(left).expect("rename event must arrive");
+                if path.file_name().is_some_and(|f| f == name) {
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

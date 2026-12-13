@@ -158,6 +158,7 @@ pub fn parse_central_run_str(content: &str) -> Option<KovaakRun> {
             dpi: sens.dpi,
             shots: metrics.shots,
             hits: metrics.hits,
+            fight_time: file.duration_ms.map(|ms| ms as f64 / 1000.0),
             avg_fps: env.median_fps,
             presented: metrics.presented,
             clean_hits: metrics.clean_hits,
@@ -423,6 +424,14 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert!(files[0].ends_with("a.json"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_duration_is_kept() {
+        let mut value: serde_json::Value = serde_json::from_str(SAMPLE).unwrap();
+        value["durationMs"] = 59_004.into();
+        let run = parse_central_run_str(&value.to_string()).unwrap();
+        assert_eq!(run.stats.fight_time, Some(59.004));
     }
 
     #[test]
