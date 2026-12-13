@@ -4,6 +4,7 @@ import { Dock, type NavTab } from "./Dock";
 import { TopBar } from "./TopBar";
 import type { Task } from "@/lib/types";
 import type { AppTheme } from "@/lib/theme";
+import type { AnimationLevel } from "@/lib/frame-throttle";
 import { cn } from "@/lib/utils";
 
 export interface AppShellProps {
@@ -19,6 +20,7 @@ export interface AppShellProps {
   onToggleWatcher: () => void;
   currentTheme?: AppTheme;
   onThemeChange?: (theme: AppTheme) => void;
+  animationLevel?: AnimationLevel;
   className?: string;
   children: React.ReactNode;
 }
@@ -36,6 +38,7 @@ export function AppShell({
   onToggleWatcher,
   currentTheme,
   onThemeChange,
+  animationLevel = "moderado",
   className,
   children,
 }: AppShellProps) {
@@ -60,7 +63,7 @@ export function AppShell({
       )}
     >
       {/* Interactive Spatial Nebula & Cosmic Dust Cloud */}
-      <Backdrop />
+      <Backdrop animationLevel={animationLevel} />
 
       {/* Mobile bottom floating dock (< md) */}
       <Dock

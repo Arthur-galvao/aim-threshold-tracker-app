@@ -5,6 +5,7 @@ import { SettingsProvider, useSettings } from "@/hooks/useSettings";
 import { WatcherProvider, useWatcher } from "@/hooks/useKovaakWatcher";
 import { RandomizerProvider, useSensRandomizer } from "@/hooks/useSensRandomizer";
 import { LiveSessionProvider, useLiveSession } from "@/hooks/useLiveSession";
+import { GameProvider, useGame } from "@/hooks/useGame";
 import { useScenarioMetaSync } from "@/hooks/useScenarioMetaSync";
 import { useWindowActivityGuard } from "@/hooks/useWindowActivityGuard";
 import { useTrayLabels } from "@/hooks/useTrayLabels";
@@ -12,6 +13,7 @@ import { TrackerWorkspaceProvider } from "@/context/TrackerWorkspaceContext";
 import { I18nProvider, useI18n } from "@/lib/i18n";
 import { ToastProvider, useToast, MigrationProgress, FocusPromptHost } from "@/components/ui";
 import { AppShell, type NavTab } from "@/components/shell";
+import { TodayView } from "@/components/views/today";
 import { DashboardView } from "@/components/views/dashboard";
 import { RecoveryNotice } from "@/components/dialogs/RecoveryNotice";
 import type { AppSettings, Playlist } from "@/lib/types";
@@ -68,6 +70,7 @@ function AppContent() {
   const { t } = useI18n();
   const { showToast } = useToast();
   const live = useLiveSession();
+  const { effectiveMotion } = useGame();
 
   const {
     appData,
@@ -105,7 +108,7 @@ function AppContent() {
     testWriter: testRawaccelWriter,
   } = useSensRandomizer();
 
-  const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const [activeTab, setActiveTab] = useState<NavTab>("today");
   const [settingsOpen, setSettingsOpen] = useState(() => {
     if (typeof window !== "undefined") {
       const p = new URLSearchParams(window.location.search).get("dialog");
@@ -207,8 +210,15 @@ function AppContent() {
       onToggleWatcher={toggleWatcher}
       currentTheme={theme}
       onThemeChange={setTheme}
+      animationLevel={effectiveMotion ? "moderado" : "sutil"}
     >
       <Suspense fallback={<ViewSkeleton />}>
+        {activeTab === "today" && (
+          <TodayView
+            onOpenPlaylists={() => setActiveTab("playlist")}
+            onOpenManualSession={() => setSessionSheetOpen(true)}
+          />
+        )}
         {activeTab === "dashboard" && <DashboardView />}
         {activeTab === "randomizer" && <RandomizerView />}
         {activeTab === "lab" && <LabView />}
@@ -330,7 +340,9 @@ export default function App() {
               <TrackerWorkspaceProvider>
                 <RandomizerProvider>
                   <LiveSessionProvider>
-                    <AppContent />
+                    <GameProvider>
+                      <AppContent />
+                    </GameProvider>
                   </LiveSessionProvider>
                 </RandomizerProvider>
               </TrackerWorkspaceProvider>

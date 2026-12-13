@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { motion } from "motion/react";
 import {
   ChartLineUp,
+  Flame,
   Flask,
   Gear,
   Playlist as PlaylistIcon,
@@ -12,7 +13,7 @@ import { useApp } from "@/hooks/useAppData";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
-export type NavTab = "dashboard" | "randomizer" | "playlist" | "lab";
+export type NavTab = "today" | "dashboard" | "randomizer" | "playlist" | "lab";
 
 export interface DockProps {
   activeTab: NavTab;
@@ -52,14 +53,17 @@ export function Dock({
 
       if (e.key === "1") {
         e.preventDefault();
-        onTabChange("dashboard");
+        onTabChange("today");
       } else if (e.key === "2") {
         e.preventDefault();
-        onTabChange("randomizer");
+        onTabChange("dashboard");
       } else if (e.key === "3") {
         e.preventDefault();
-        onTabChange("playlist");
+        onTabChange("randomizer");
       } else if (e.key === "4") {
+        e.preventDefault();
+        onTabChange("playlist");
+      } else if (e.key === "5") {
         e.preventDefault();
         onTabChange("lab");
       }
@@ -77,9 +81,17 @@ export function Dock({
     icon: (active: boolean) => React.ReactNode;
   }> = [
     {
+      id: "today",
+      label: t("today.tabLabel"),
+      shortcut: "1",
+      icon: (active) => (
+        <Flame size={16} weight={active ? "fill" : "regular"} />
+      ),
+    },
+    {
       id: "dashboard",
       label: t("header.guide"),
-      shortcut: "1",
+      shortcut: "2",
       icon: (active) => (
         <ChartLineUp size={16} weight={active ? "fill" : "regular"} />
       ),
@@ -87,7 +99,7 @@ export function Dock({
     {
       id: "randomizer",
       label: "Randomizer",
-      shortcut: "2",
+      shortcut: "3",
       icon: (active) => (
         <Shuffle size={16} weight={active ? "fill" : "regular"} />
       ),
@@ -95,7 +107,7 @@ export function Dock({
     {
       id: "playlist",
       label: "Playlists",
-      shortcut: "3",
+      shortcut: "4",
       badge: isPlaylistRunning,
       icon: (active) => (
         <PlaylistIcon size={16} weight={active ? "fill" : "regular"} />
@@ -104,7 +116,7 @@ export function Dock({
     {
       id: "lab",
       label: t("lab.tabLabel"),
-      shortcut: "4",
+      shortcut: "5",
       icon: (active) => (
         <Flask size={16} weight={active ? "fill" : "regular"} />
       ),
@@ -204,7 +216,7 @@ export function Dock({
                 aria-label={`${item.label} (atalho ${item.shortcut})`}
                 aria-current={isActive ? "page" : undefined}
                 className={cn(
-                  "group relative z-10 flex h-8 px-3.5 items-center justify-center gap-2 rounded-full text-xs font-medium transition-all duration-200 cursor-pointer select-none focus-visible:outline-none active:scale-95",
+                  "group relative z-10 flex h-8 px-2.5 xl:px-3.5 items-center justify-center gap-1.5 rounded-full text-xs font-medium whitespace-nowrap transition-all duration-200 cursor-pointer select-none focus-visible:outline-none active:scale-95",
                   isActive
                     ? "text-text-main font-semibold"
                     : "text-text-secondary hover:text-text-main"

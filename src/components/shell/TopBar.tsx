@@ -82,9 +82,9 @@ export function TopBar({
         className
       )}
     >
-      <div className="liquid-surface liquid-interactive px-3 py-2 rounded-full flex items-center justify-between gap-3">
+      <div className="liquid-surface liquid-interactive px-2.5 lg:px-3 py-2 rounded-full flex items-center justify-between gap-2 lg:gap-3">
         {/* Left: Brand Mark + Scenario Switcher */}
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 shrink">
           <div
             aria-hidden="true"
             className="group hidden sm:flex h-8 w-8 items-center justify-center rounded-full liquid-well text-score shrink-0 transition-all duration-300 hover:border-score/40 hover:shadow-[0_0_14px_rgb(var(--score-rgb)/0.3)]"
@@ -179,12 +179,12 @@ export function TopBar({
               />
             }
             onClick={onOpenSessionSheet}
-            className="rounded-full px-3.5"
+            className="rounded-full px-3 xl:px-3.5"
           >
-            <span className="hidden sm:inline">
+            <span className="hidden xl:inline">
               {t("session.title")}
             </span>
-            <span className="sm:hidden">{t("topbar.runShort")}</span>
+            <span className="xl:hidden">{t("topbar.runShort")}</span>
           </Button>
 
           {onThemeChange && (
