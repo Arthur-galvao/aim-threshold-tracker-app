@@ -57,6 +57,21 @@ pub fn save_game_settings_at(dir: &Path, value: &Value) -> Result<(), String> {
     storage::atomic_write(&dir.join(GAME_SETTINGS_FILE), &bytes)
 }
 
+/// Replaces the settings with the ones from a backup, keeping a copy of the
+/// current ones in `backups/` so an import can be undone.
+pub fn replace_game_settings_at(dir: &Path, value: &Value) -> Result<(), String> {
+    let current = load_game_settings_at(dir);
+    if !current.is_null() && current != *value {
+        let backups = dir.join("backups");
+        fs::create_dir_all(&backups).map_err(|e| crate::errors::err_d("backup_failed", e))?;
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%3f");
+        let bytes = serde_json::to_vec_pretty(&current)
+            .map_err(|e| crate::errors::err_d("json_serialize_failed", e))?;
+        storage::atomic_write(&backups.join(format!("pre-import-game-settings-{stamp}.json")), &bytes)?;
+    }
+    save_game_settings_at(dir, value)
+}
+
 #[tauri::command]
 pub fn get_game_settings(app: AppHandle) -> Result<Value, String> {
     let dir = storage::data_dir(&app)?;
@@ -826,6 +841,22 @@ mod tests {
         let plan = plan_launch(Some(&exe), &empty_bases, "ok-key", "test", false).unwrap();
         assert_eq!(plan.program, exe);
         assert_eq!(plan.args, vec!["--drill=ok-key", "--mode=test"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replacing_game_settings_keeps_a_copy_of_the_current_ones() {
+        let dir = std::env::temp_dir().join(format!("att-game-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mine = serde_json::json!({ "weeklyGoal": 4 });
+        save_game_settings_at(&dir, &mine).unwrap();
+        replace_game_settings_at(&dir, &serde_json::json!({ "weeklyGoal": 2 })).unwrap();
+        assert_eq!(load_game_settings_at(&dir)["weeklyGoal"], 2);
+        let copies: Vec<_> = fs::read_dir(dir.join("backups")).unwrap().flatten().collect();
+        assert_eq!(copies.len(), 1);
+        let saved: Value = serde_json::from_str(&fs::read_to_string(copies[0].path()).unwrap()).unwrap();
+        assert_eq!(saved, mine);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -162,9 +162,21 @@ export async function replaceAllData(
   return cmd<RevisionResult>("replace_all_data", { data, reason });
 }
 
+/** Around a backup import, so the game layer neither saves over nor keeps stale settings. */
+export const GAME_IMPORT_START = "att:game-import-start";
+export const GAME_IMPORT_END = "att:game-import-end";
+
 export async function importJsonBackup(json: string): Promise<RevisionResult> {
-  if (!isTauri()) return web(() => getWebBackend().importJsonBackup(json));
-  return cmd<RevisionResult>("import_json_backup", { json });
+  const notify = (name: string) => {
+    if (typeof window !== "undefined") window.dispatchEvent(new Event(name));
+  };
+  notify(GAME_IMPORT_START);
+  try {
+    if (!isTauri()) return await web(() => getWebBackend().importJsonBackup(json));
+    return await cmd<RevisionResult>("import_json_backup", { json });
+  } finally {
+    notify(GAME_IMPORT_END);
+  }
 }
 
 /** Rust grava o snapshot atual dos dados no caminho escolhido (Plano 08, T8.8). */

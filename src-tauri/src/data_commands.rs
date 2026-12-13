@@ -364,7 +364,7 @@ pub fn import_json_backup(app: AppHandle, json: String) -> Result<RevisionResult
     // Restore the habit-game settings carried by the backup, when present.
     if let Some(game_settings) = game_settings.filter(|v| !v.is_null()) {
         let dir = storage::data_dir(&app)?;
-        crate::game_backend::save_game_settings_at(&dir, &game_settings)?;
+        crate::game_backend::replace_game_settings_at(&dir, &game_settings)?;
     }
     Ok(result)
 }

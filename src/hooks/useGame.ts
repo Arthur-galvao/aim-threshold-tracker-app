@@ -22,6 +22,8 @@ import {
   type GameState,
 } from "@/lib/game";
 import {
+  GAME_IMPORT_END,
+  GAME_IMPORT_START,
   getAutostart,
   getGameSettings,
   getTrainerPath,
@@ -150,30 +152,55 @@ export function GameProvider({
     return () => mql.removeEventListener("change", onChange);
   }, []);
 
-  // Load persisted settings, trainer path, and autostart once
+  // Nothing is saved until the stored settings were read: saving defaults would erase them.
+  const loadedRef = useRef(false);
+  const baselineReadyRef = useRef(false);
+
+  // Load persisted settings, trainer path and autostart; reload after a backup import
   useEffect(() => {
-    let cancelled = false;
-    void Promise.all([
-      getGameSettings().catch(() => null),
-      getTrainerPath().catch(() => null),
-      getAutostart().catch(() => false),
-    ]).then(([rawSettings, path, auto]) => {
-      if (cancelled) return;
-      const parsedSettings = parseGameSettings(rawSettings);
-      const parsedUi = parseGameUiPrefs(rawSettings);
-      setSettings(parsedSettings);
-      setUiPrefs(parsedUi);
-      setTrainerPathState(path);
-      setAutostartState(Boolean(auto));
-      setLoaded(true);
-    });
+    let generation = 0;
+    let retryTimer: number | undefined;
+    const suspend = () => {
+      generation += 1;
+      window.clearTimeout(retryTimer);
+      loadedRef.current = false;
+      baselineReadyRef.current = false; // imported history is not a new run to celebrate
+      setLoaded(false);
+    };
+    const load = () => {
+      const current = ++generation;
+      void Promise.all([
+        getGameSettings(),
+        getTrainerPath().catch(() => null),
+        getAutostart().catch(() => false),
+      ])
+        .then(([rawSettings, path, auto]) => {
+          if (current !== generation) return;
+          setSettings(parseGameSettings(rawSettings));
+          setUiPrefs(parseGameUiPrefs(rawSettings));
+          setTrainerPathState(path);
+          setAutostartState(Boolean(auto));
+          loadedRef.current = true;
+          setLoaded(true);
+        })
+        .catch(() => {
+          if (current === generation) retryTimer = window.setTimeout(load, 2000);
+        });
+    };
+    load();
+    window.addEventListener(GAME_IMPORT_START, suspend);
+    window.addEventListener(GAME_IMPORT_END, load);
     return () => {
-      cancelled = true;
+      generation += 1;
+      window.clearTimeout(retryTimer);
+      window.removeEventListener(GAME_IMPORT_START, suspend);
+      window.removeEventListener(GAME_IMPORT_END, load);
     };
   }, []);
 
   const persist = useCallback(
     async (nextSettings: GameSettings, nextUi: GameUiPrefs) => {
+      if (!loadedRef.current) return;
       setSettings(nextSettings);
       setUiPrefs(nextUi);
       await saveGameSettings(buildPersistedGamePayload(nextSettings, nextUi));
@@ -270,7 +297,6 @@ export function GameProvider({
   }, [loaded, state.nextReminder, uiPrefs.routineCue, lang, t]);
 
   // Post-run celebration diff detection (handles batches & hidden window)
-  const baselineReadyRef = useRef(false);
   const prevStateRef = useRef<GameState | null>(null);
   const prevCountingIdsRef = useRef<Set<string>>(new Set());
   const hiddenBeforeStateRef = useRef<GameState | null>(null);

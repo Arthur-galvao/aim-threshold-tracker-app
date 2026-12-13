@@ -325,10 +325,14 @@ pub struct RunOutcome {
 
 /// Sessions store local wall-clock time without an offset. Central run files
 /// carry UTC instants, so those are converted; other trainers already write local time.
+/// The stored time is when the round ended (start + duration): the game day is
+/// decided by the end, which matters for a round that crosses the 04:00 rollover.
 fn session_wall_time(run: &KovaakRun) -> String {
     if run.scenario_key.is_some() {
         if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(run.datetime.trim()) {
-            return instant.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string();
+            let duration_ms = (run.stats.fight_time.unwrap_or(0.0).max(0.0) * 1000.0) as i64;
+            let ended = instant + chrono::Duration::milliseconds(duration_ms.min(86_400_000));
+            return ended.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string();
         }
     }
     run.datetime.clone()
@@ -1316,6 +1320,16 @@ mod tests {
         let session = &data.tasks[0].sessions[0];
         assert_eq!(session.datetime.as_deref(), Some(expected.as_str()));
         assert_eq!(session.date, expected[..10]);
+
+        // With a duration, the stored time is the end of the round.
+        run.stats.fight_time = Some(60.0);
+        let end = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 1, 31, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        assert_eq!(session_wall_time(&run), end);
 
         // Other trainers already write local time: stored as is.
         let mut other = central_run("KovaaK", "x", "kovaak", "id-k");
