@@ -22,6 +22,35 @@ import { SAMPLE_DATA } from "./sample-data.ts";
  */
 
 export const WEB_STORAGE_KEY = "AIM_THRESHOLD_TRACKER_DATA";
+export const WEB_GAME_SETTINGS_KEY = "AIM_GAME_SETTINGS";
+export const WEB_TRAINER_PATH_KEY = "AIM_TRAINER_PATH";
+export const WEB_AUTOSTART_KEY = "AIM_AUTOSTART";
+
+/** Input for `launchTraining` (see `tauri-bridge.ts`). */
+export interface LaunchTrainingInput {
+  scenarioKey: string;
+  /** `"train" | "test"`; the bridge defaults an omitted mode to `"train"`. */
+  mode?: string;
+}
+
+/** Result of `launchTraining`; `detail` carries the clear failure reason. */
+export interface LaunchTrainingResult {
+  ok: boolean;
+  code?: "not_configured" | "not_found" | "failed";
+  detail?: string;
+}
+
+/** Input for `scheduleReminder` (`null` cancels). */
+export interface ScheduleReminderInput {
+  atMs: number;
+  title: string;
+  body: string;
+}
+
+/** Scenario keys accepted by the trainer: `^[a-z0-9-]{1,64}$`. */
+export function isValidScenarioKey(key: string): boolean {
+  return /^[a-z0-9-]{1,64}$/.test(key);
+}
 const DEFAULT_CATEGORY = "Click Timing";
 const DEFAULT_SUBCATEGORY = "Precision";
 const MAX_INTENT_CUE_CHARS = 80;
@@ -102,6 +131,43 @@ export function createWebBackend(options: WebBackendOptions = {}) {
       storage?.setItem(WEB_STORAGE_KEY, JSON.stringify(data));
     } catch {
       // storage cheio/indisponível: segue em memória
+    }
+  }
+
+  // --- Habit-game desktop bridge fallbacks (browser: harmless no-ops) ---
+
+  function loadGameSettings(): unknown {
+    try {
+      const stored = storage?.getItem(WEB_GAME_SETTINGS_KEY);
+      return stored ? (JSON.parse(stored) as unknown) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveGameSettingsValue(value: unknown): void {
+    try {
+      storage?.setItem(WEB_GAME_SETTINGS_KEY, JSON.stringify(value ?? null));
+    } catch {
+      // ignored: in-memory only in the browser
+    }
+  }
+
+  function loadTrainerPath(): string | null {
+    try {
+      const stored = storage?.getItem(WEB_TRAINER_PATH_KEY);
+      return stored && stored.trim() ? stored : null;
+    } catch {
+      return null;
+    }
+  }
+
+  let reminderTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearReminderTimer(): void {
+    if (reminderTimer !== null) {
+      clearTimeout(reminderTimer);
+      reminderTimer = null;
     }
   }
 
@@ -298,7 +364,82 @@ export function createWebBackend(options: WebBackendOptions = {}) {
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks)) {
         throw new BackendError("invalid_backup");
       }
-      return this.replaceAllData(parsed, "import");
+      const result = this.replaceAllData(parsed, "import");
+      // Backups exported by the desktop app carry `gameSettings` next to the tasks.
+      if ("gameSettings" in parsed) {
+        const gs = (parsed as { gameSettings?: unknown }).gameSettings;
+        if (gs !== null && gs !== undefined) saveGameSettingsValue(gs);
+      }
+      return result;
+    },
+
+    /** Game settings blob (opaque here; parsing is `parseGameSettings`). */
+    getGameSettings(): unknown {
+      return loadGameSettings();
+    },
+
+    saveGameSettings(value: unknown): void {
+      saveGameSettingsValue(value);
+    },
+
+    /** The browser cannot start the trainer; validation mirrors the Rust side. */
+    launchTraining(input: LaunchTrainingInput): LaunchTrainingResult {
+      if (!input || typeof input.scenarioKey !== "string" || !isValidScenarioKey(input.scenarioKey)) {
+        return { ok: false, code: "failed", detail: "invalid_scenario_key" };
+      }
+      if (input.mode !== "train" && input.mode !== "test") {
+        return { ok: false, code: "failed", detail: "invalid_mode" };
+      }
+      return { ok: false, code: "not_found", detail: "browser_unavailable" };
+    },
+
+    getTrainerPath(): string | null {
+      return loadTrainerPath();
+    },
+
+    setTrainerPath(path: string | null): void {
+      try {
+        if (path === null || !path.trim()) storage?.setItem(WEB_TRAINER_PATH_KEY, "");
+        else storage?.setItem(WEB_TRAINER_PATH_KEY, path.trim());
+      } catch {
+        // ignored
+      }
+    },
+
+    getAutostart(): boolean {
+      try {
+        return storage?.getItem(WEB_AUTOSTART_KEY) === "1";
+      } catch {
+        return false;
+      }
+    },
+
+    setAutostart(on: boolean): void {
+      try {
+        storage?.setItem(WEB_AUTOSTART_KEY, on ? "1" : "0");
+      } catch {
+        // ignored
+      }
+    },
+
+    /** One pending reminder, replaced/cancelled per call. Browser: timer only. */
+    scheduleReminder(reminder: ScheduleReminderInput | null): void {
+      clearReminderTimer();
+      if (!reminder || !Number.isFinite(reminder.atMs)) return;
+      const delay = reminder.atMs - Date.now();
+      if (delay > 2_147_483_647) return;
+      const fire = () => {
+        reminderTimer = null;
+        try {
+          const Ctor = (globalThis as { Notification?: typeof Notification }).Notification;
+          if (Ctor) new Ctor(reminder.title, { body: reminder.body });
+        } catch {
+          // notifications unavailable: tray-less browser fallback stays silent
+        }
+      };
+      reminderTimer = setTimeout(fire, Math.max(0, delay));
+      // Do not keep a Node test process alive just for a pending reminder.
+      (reminderTimer as unknown as { unref?: () => void }).unref?.();
     },
   };
 }

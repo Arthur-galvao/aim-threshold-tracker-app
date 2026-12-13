@@ -12,6 +12,7 @@ mod watcher;
 mod sens_ledger;
 mod aimlab;
 mod central_run;
+mod game_backend;
 pub mod sampler;
 
 use std::collections::{HashMap, HashSet};
@@ -47,6 +48,8 @@ pub struct AppState {
     pub measuring: Mutex<bool>,
     pub upcoming_scenario: Mutex<Option<String>>,
     pub load_report: Mutex<Option<storage::LoadReport>>,
+    /// Single pending habit reminder (replaced/cancelled per schedule call).
+    pub reminder: Mutex<game_backend::ReminderState>,
 }
 
 #[tauri::command]
@@ -84,12 +87,21 @@ fn get_playlist_in_progress(state: State<'_, AppState>) -> Result<Option<crate::
 /// Itens do menu da bandeja, guardados para trocar os textos ao mudar o idioma (T8.6).
 pub struct TrayItems {
     pub open: MenuItem<tauri::Wry>,
+    pub train_now: MenuItem<tauri::Wry>,
     pub quit: MenuItem<tauri::Wry>,
 }
 
 #[tauri::command]
-fn set_tray_labels(state: State<'_, TrayItems>, open: String, quit: String) -> Result<(), String> {
+fn set_tray_labels(
+    state: State<'_, TrayItems>,
+    open: String,
+    quit: String,
+    train_now: Option<String>,
+) -> Result<(), String> {
     state.open.set_text(open).map_err(|e| err_d("tray_labels_failed", e))?;
+    if let Some(label) = train_now {
+        state.train_now.set_text(label).map_err(|e| err_d("tray_labels_failed", e))?;
+    }
     state.quit.set_text(quit).map_err(|e| err_d("tray_labels_failed", e))?;
     Ok(())
 }
@@ -473,6 +485,12 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // Autostart launch: stay hidden in the tray.
+            if game_backend::starts_hidden(std::env::args()) {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             let (mut data, data_report) = storage::load_app_data(app.handle());
             let (mut settings, settings_report) = storage::load_settings(app.handle());
             // DPI único (REV-24): AppSettings.mouse_dpi é a fonte; o espelho do randomizer segue ela.
@@ -583,6 +601,7 @@ pub fn run() {
                 measuring: Mutex::new(false),
                 upcoming_scenario: Mutex::new(None),
                 load_report: Mutex::new(Some(data_report)),
+                reminder: Mutex::new(game_backend::ReminderState::default()),
             });
 
             // Backfill dos CSVs (passo c da migração v2) fora do caminho de boot: parse em thread,
@@ -637,13 +656,15 @@ pub fn run() {
             }
 
             let open_item = MenuItemBuilder::with_id("open", "Abrir Aim Threshold Tracker").build(app)?;
+            let train_now_item = MenuItemBuilder::with_id("train_now", "Treinar agora").build(app)?;
             let separator = PredefinedMenuItem::separator(app)?;
             let quit_item = MenuItemBuilder::with_id("quit", "Sair").build(app)?;
             let menu = MenuBuilder::new(app)
-                .items(&[&open_item, &separator, &quit_item])
+                .items(&[&open_item, &train_now_item, &separator, &quit_item])
                 .build()?;
             app.manage(TrayItems {
                 open: open_item.clone(),
+                train_now: train_now_item.clone(),
                 quit: quit_item.clone(),
             });
 
@@ -661,6 +682,9 @@ pub fn run() {
                                 let _ = w.unminimize();
                                 let _ = w.set_focus();
                             }
+                        }
+                        "train_now" => {
+                            game_backend::emit_train_now(app);
                         }
                         "quit" => {
                             app.exit(0);
@@ -756,6 +780,14 @@ pub fn run() {
             aimlab::sync_aimlab_sqlite,
             aimlab::import_aimlab_csv,
             central_run::import_central_runs,
+            game_backend::get_game_settings,
+            game_backend::save_game_settings,
+            game_backend::launch_training,
+            game_backend::get_trainer_path,
+            game_backend::set_trainer_path,
+            game_backend::get_autostart,
+            game_backend::set_autostart,
+            game_backend::schedule_reminder,
         ])
         .build(tauri::generate_context!())
         .expect("erro ao construir o aplicativo Tauri")

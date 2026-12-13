@@ -180,9 +180,23 @@ pub struct ExportResult {
 /// Exporta o snapshot atual (formato de backup, aceito por `import_json_backup`) em `path`,
 /// caminho escolhido pelo diálogo nativo de salvar do front.
 #[tauri::command]
-pub fn export_app_data(state: State<'_, AppState>, path: String) -> Result<ExportResult, String> {
+pub fn export_app_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<ExportResult, String> {
     let (_, data) = state.data.snapshot();
-    let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+    let mut value = serde_json::to_value(&data).map_err(|e| e.to_string())?;
+    // The habit-game settings ride along with the backup when present.
+    if let Ok(dir) = storage::data_dir(&app) {
+        let game_settings = crate::game_backend::load_game_settings_at(&dir);
+        if !game_settings.is_null() {
+            if let Some(object) = value.as_object_mut() {
+                object.insert("gameSettings".to_string(), game_settings);
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
     storage::atomic_write(std::path::Path::new(&path), &bytes)?;
     Ok(ExportResult { path })
 }
@@ -344,6 +358,13 @@ pub fn import_json_backup(app: AppHandle, json: String) -> Result<RevisionResult
     if !raw.is_object() || !raw.get("tasks").is_some_and(|t| t.is_array()) {
         return Err("invalid_backup".to_string());
     }
+    let game_settings = raw.get("gameSettings").cloned();
     let data: AppData = serde_json::from_value(raw).map_err(|_| "invalid_backup".to_string())?;
-    replace_all(&app, data, "import")
+    let result = replace_all(&app, data, "import")?;
+    // Restore the habit-game settings carried by the backup, when present.
+    if let Some(game_settings) = game_settings.filter(|v| !v.is_null()) {
+        let dir = storage::data_dir(&app)?;
+        crate::game_backend::save_game_settings_at(&dir, &game_settings)?;
+    }
+    Ok(result)
 }

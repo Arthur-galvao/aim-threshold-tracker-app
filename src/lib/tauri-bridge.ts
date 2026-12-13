@@ -24,7 +24,14 @@ import type {
 } from "./types";
 import { DEFAULT_LAB_SETTINGS, DEFAULT_TRAINING_SETTINGS } from "./types";
 import { toBackendError } from "./backend-error";
-import { getWebBackend } from "./web-backend";
+import {
+  getWebBackend,
+  type LaunchTrainingInput,
+  type LaunchTrainingResult,
+  type ScheduleReminderInput,
+} from "./web-backend";
+
+export type { LaunchTrainingInput, LaunchTrainingResult, ScheduleReminderInput };
 
 const isTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -167,9 +174,9 @@ export async function exportAppData(path: string): Promise<{ path: string }> {
 }
 
 /** Rótulos do menu da bandeja (Plano 08, T8.6). Sem Tauri é no-op. */
-export async function setTrayLabels(open: string, quit: string): Promise<void> {
+export async function setTrayLabels(open: string, quit: string, trainNow?: string): Promise<void> {
   if (!isTauri()) return;
-  await cmd<null>("set_tray_labels", { open, quit });
+  await cmd<null>("set_tray_labels", { open, quit, trainNow: trainNow ?? null });
 }
 
 /** Progresso do backfill de estatísticas a partir dos CSVs antigos no primeiro boot pós-update. */
@@ -393,4 +400,72 @@ export async function revealInFolder(path: string): Promise<void> {
   } catch (err) {
     console.error("Erro ao abrir pasta:", err);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Habit game desktop bridge. The Rust side owns storage, the trainer launch,
+// autostart, the reminder timer and the tray "train now" item. Without Tauri,
+// `web-backend` provides harmless fallbacks with the same shapes.
+// ---------------------------------------------------------------------------
+
+/** Opaque game-settings JSON (`null` when absent/corrupt); parsing belongs to `parseGameSettings`. */
+export async function getGameSettings(): Promise<unknown> {
+  if (!isTauri()) return web(() => getWebBackend().getGameSettings());
+  return cmd<unknown>("get_game_settings");
+}
+
+export async function saveGameSettings(value: unknown): Promise<void> {
+  if (!isTauri()) return web(() => getWebBackend().saveGameSettings(value));
+  await cmd<null>("save_game_settings", { value });
+}
+
+/**
+ * Starts openVaim on `scenarioKey` (`--drill=<key> --mode=train|test`).
+ * Runtime failures come back as `{ ok: false, code, detail }`, never thrown:
+ * `not_configured` (no trainer path and no detected default), `not_found`
+ * (configured/detected path does not resolve), `failed` (e.g. VALORANT
+ * running, spawn error, invalid key/mode; see `detail`).
+ */
+export async function launchTraining(input: LaunchTrainingInput): Promise<LaunchTrainingResult> {
+  const normalized: LaunchTrainingInput = { ...input, mode: input.mode ?? "train" };
+  if (!isTauri()) return web(() => getWebBackend().launchTraining(normalized));
+  return cmd<LaunchTrainingResult>("launch_training", { input: normalized });
+}
+
+/** Effective trainer path: the configured one, else the detected default. */
+export async function getTrainerPath(): Promise<string | null> {
+  if (!isTauri()) return web(() => getWebBackend().getTrainerPath());
+  return cmd<string | null>("get_trainer_path");
+}
+
+/** An openVaim `.exe`, or a fork folder containing `app/`; `null`/blank clears. */
+export async function setTrainerPath(path: string | null): Promise<void> {
+  if (!isTauri()) return web(() => getWebBackend().setTrainerPath(path));
+  await cmd<null>("set_trainer_path", { path });
+}
+
+/** Windows autostart (opt-in, off by default); starts hidden in the tray. */
+export async function getAutostart(): Promise<boolean> {
+  if (!isTauri()) return web(() => getWebBackend().getAutostart());
+  return cmd<boolean>("get_autostart");
+}
+
+export async function setAutostart(on: boolean): Promise<void> {
+  if (!isTauri()) return web(() => getWebBackend().setAutostart(on));
+  await cmd<null>("set_autostart", { on });
+}
+
+/**
+ * Schedules the single pending reminder (replaces any earlier one; `null`
+ * cancels). Kept by the Rust side so it fires while the window is hidden.
+ */
+export async function scheduleReminder(reminder: ScheduleReminderInput | null): Promise<void> {
+  if (!isTauri()) return web(() => getWebBackend().scheduleReminder(reminder));
+  await cmd<null>("schedule_reminder", { reminder });
+}
+
+/** Fired by the tray "Train now" item (and the notification click where supported). */
+export function onTrainNow(callback: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) return Promise.resolve(() => {});
+  return listen<unknown>("train_now", () => callback());
 }
