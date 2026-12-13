@@ -114,6 +114,8 @@ export interface SensPrediction {
   wParam?: number;
   lambda?: number;
   ci?: { low: number | null; high: number | null };
+  /** Plausible range (cm/360): every eligible bin whose interval overlaps the best bin's interval. Null when data is insufficient. */
+  plausibleRange?: { low: number; high: number } | null;
   reasons?: Key[];
 }
 
@@ -561,17 +563,29 @@ export function predictOptimalSensitivity(
     const eligibleBins = binStats.filter(
       (b) => kernelSupport(b.k, binStats, 1.5) >= minSupport
     );
-    const candidateBins = eligibleBins.length > 0 ? eligibleBins : binStats;
+    // No bin qualifies: do NOT silently fall back to all bins as a valid
+    // selection. The best-bin fields below are still filled (so callers keep
+    // a prediction object), but confidence is forced to "insufficient",
+    // the plausible range is null, and consumers must not treat the value
+    // as a recommendation (see the confidence override further down).
+    const noEligibleBins = eligibleBins.length === 0;
+    const candidateBins = noEligibleBins ? binStats : eligibleBins;
+
+    // Per-bin penalized score and its shrunk sd (interval half-width).
+    const binInterval = new Map<number, { sdK: number; score: number }>();
+    for (const b of binStats) {
+      const sd_bin = b.sd !== null && b.n >= 2 ? b.sd : globalSd;
+      const sdK = Math.sqrt(
+        ((b.n - 1) * Math.pow(sd_bin, 2) + 3 * Math.pow(globalSd, 2)) / (b.n - 1 + 3)
+      );
+      binInterval.set(b.k, { sdK, score: b.smooth - lambda * sdK });
+    }
 
     let bestBin = candidateBins[0];
     let bestScore = -Infinity;
 
     for (const b of candidateBins) {
-      const sd_bin = b.sd !== null && b.n >= 2 ? b.sd : globalSd;
-      const sd_k = Math.sqrt(
-        ((b.n - 1) * Math.pow(sd_bin, 2) + 3 * Math.pow(globalSd, 2)) / (b.n - 1 + 3)
-      );
-      const score_k = b.smooth - lambda * sd_k;
+      const score_k = binInterval.get(b.k)!.score;
       if (score_k > bestScore || (score_k === bestScore && b.cm > bestBin.cm)) {
         bestScore = score_k;
         bestBin = b;
@@ -579,6 +593,25 @@ export function predictOptimalSensitivity(
     }
 
     const kernelBest = bestBin.cm;
+
+    // Plausible range: every eligible bin whose interval
+    // [smooth - sdK, smooth + sdK] overlaps the best bin's interval.
+    let plausibleRange: { low: number; high: number } | null = null;
+    if (!noEligibleBins) {
+      const bestSdK = binInterval.get(bestBin.k)!.sdK;
+      const bestLo = bestBin.smooth - bestSdK;
+      const bestHi = bestBin.smooth + bestSdK;
+      const overlapping = candidateBins.filter((b) => {
+        const sdK = binInterval.get(b.k)!.sdK;
+        return b.smooth - sdK <= bestHi && bestLo <= b.smooth + sdK;
+      });
+      if (overlapping.length > 0) {
+        plausibleRange = {
+          low: Math.min(...overlapping.map((b) => b.cm)),
+          high: Math.max(...overlapping.map((b) => b.cm)),
+        };
+      }
+    }
 
     const ptsForFit = pts.map((p) => ({ cm: p.cm, y: p.rel, w: p.w }));
     const quadFit = fitQuadraticLog(ptsForFit);
@@ -623,8 +656,14 @@ export function predictOptimalSensitivity(
     } else {
       confidence = "insufficient";
     }
+    if (noEligibleBins) {
+      confidence = "insufficient";
+    }
 
     const reasons: Key[] = [];
+    if (noEligibleBins) {
+      reasons.push("randomizer.reasonSparseBins");
+    }
     if (totalN < 15) {
       reasons.push("randomizer.reasonFewRuns");
     }
@@ -649,6 +688,7 @@ export function predictOptimalSensitivity(
       wParam,
       lambda,
       ci,
+      plausibleRange,
       reasons,
     };
   };

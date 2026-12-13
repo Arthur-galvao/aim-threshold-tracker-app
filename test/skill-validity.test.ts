@@ -40,6 +40,19 @@ describe("classifyRun", () => {
     assert.equal(classifyRun(ok[1], ctxFor(ok)).valid, true);
   });
 
+  it("0: run não concluída (runCompleted=false) -> incomplete, nunca válida", () => {
+    const runs = threeRuns({ runCompleted: false });
+    assert.equal(classifyRun(runs[1], ctxFor(runs)).valid, false);
+    assert.equal(classifyRun(runs[1], ctxFor(runs)).reason, "incomplete");
+    // Completed or legacy (absent) runs are unaffected.
+    const done = threeRuns({ runCompleted: true });
+    assert.equal(classifyRun(done[1], ctxFor(done)).valid, true);
+    const legacy = threeRuns();
+    assert.equal(classifyRun(legacy[1], ctxFor(legacy)).valid, true);
+    // classifyBasic (Lab path) excludes them too.
+    assert.equal(classifyBasic(runs[1], ctxFor(runs))?.reason, "incomplete");
+  });
+
   it("3: primeira run da sessão -> warmup", () => {
     const runs = threeRuns();
     assert.equal(classifyRun(runs[0], ctxFor(runs)).reason, "warmup");

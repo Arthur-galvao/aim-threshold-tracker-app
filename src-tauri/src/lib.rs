@@ -11,6 +11,7 @@ mod storage;
 mod watcher;
 mod sens_ledger;
 mod aimlab;
+mod central_run;
 pub mod sampler;
 
 use std::collections::{HashMap, HashSet};
@@ -152,6 +153,13 @@ fn start_watcher(app: AppHandle, state: State<'_, AppState>) -> Result<(), Strin
             .or_else(|| {
                 aimlab::find_active_aimlab_replay_dir()
                     .map(|p| p.to_string_lossy().to_string())
+            })
+            .or_else(|| {
+                Some(
+                    central_run::ensure_central_runs_dir()
+                        .to_string_lossy()
+                        .to_string(),
+                )
             })
             .ok_or_else(|| err("game_dir_not_found"))?
     };
@@ -594,6 +602,17 @@ pub fn run() {
                 });
             }
 
+            // central-aim-run v1: import at boot (folder created when missing);
+            // live files arrive through the watcher branch.
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = central_run::import_central_runs(handle) {
+                        eprintln!("[central-run] boot import falhou: {e}");
+                    }
+                });
+            }
+
             if is_randomizer_enabled && avail {
                 let handle = app.handle().clone();
                 let _ = randomizer::apply_next_sens(
@@ -736,6 +755,7 @@ pub fn run() {
             test_rawaccel_writer,
             aimlab::sync_aimlab_sqlite,
             aimlab::import_aimlab_csv,
+            central_run::import_central_runs,
         ])
         .build(tauri::generate_context!())
         .expect("erro ao construir o aplicativo Tauri")

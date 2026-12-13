@@ -234,6 +234,7 @@ export function Analytics({
             <Button
               variant="secondary"
               size="sm"
+              disabled={prediction.confidence === "insufficient"}
               onClick={() => void onApplySens(prediction.predictedSens)}
               icon={<Check size={14} />}
               className="rounded-full"
@@ -304,6 +305,16 @@ export function Analytics({
               size="sm"
             />
           </div>
+
+          {/* Plausible range: eligible bins overlapping the best bin */}
+          {prediction.plausibleRange && (
+            <div className="text-xs font-mono text-text-secondary liquid-well p-2.5 rounded-control flex items-center justify-between">
+              <span className="text-text-faint">{t("randomizer.plausibleRange")}:</span>
+              <span className="text-score font-semibold tabular">
+                {prediction.plausibleRange.low.toFixed(1)} cm - {prediction.plausibleRange.high.toFixed(1)} cm
+              </span>
+            </div>
+          )}
 
           {/* Confidence Interval & Uncertainty reasons */}
           {prediction.ci && prediction.ci.low != null && prediction.ci.high != null && (

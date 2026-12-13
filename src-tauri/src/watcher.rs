@@ -65,6 +65,16 @@ pub fn spawn(app: AppHandle, path: PathBuf) -> Result<WatcherHandle, String> {
                 }
             }
 
+            // central-aim-run v1 folder (created when missing).
+            let central_runs_dir = crate::central_run::ensure_central_runs_dir();
+            if central_runs_dir != path
+                && central_runs_dir.exists()
+                && central_runs_dir.is_dir()
+                && watcher.watch(&central_runs_dir, RecursiveMode::NonRecursive).is_ok()
+            {
+                watched_any = true;
+            }
+
             if let Some(aimlab_replay_dir) = crate::aimlab::find_active_aimlab_replay_dir() {
                 if aimlab_replay_dir != path
                     && aimlab_replay_dir.exists()
@@ -104,6 +114,11 @@ fn handle_event(app: &AppHandle, event: Event) {
             let app = app.clone();
             thread::spawn(move || {
                 let _ = process_new_csv(&app, &path);
+            });
+        } else if crate::central_run::is_central_run_json(&path) {
+            let app = app.clone();
+            thread::spawn(move || {
+                let _ = crate::central_run::process_new_central_run_file(&app, &path);
             });
         } else if is_aimlab_replay_json(&path) {
             let app = app.clone();

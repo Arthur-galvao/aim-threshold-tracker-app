@@ -9,7 +9,7 @@ export interface ValidityConfig {
   baseBandRatio: number; // 1.05
 }
 
-export type InvalidReason = "warmup" | "paused" | "no_score" | "off_center_unadjustable" | "manual_excluded";
+export type InvalidReason = "warmup" | "paused" | "no_score" | "off_center_unadjustable" | "manual_excluded" | "incomplete";
 
 export interface RunValidity {
   valid: boolean;
@@ -78,6 +78,9 @@ export function classifyBasic(
   const { session } = run;
   const y = rawY(run);
   if (!(session.pb > 0)) return invalid("no_score", y);
+  // Unfinished runs (central-aim-run completed=false) are stored but never
+  // feed targets, records or skill.
+  if (session.runCompleted === false) return invalid("incomplete", y);
   if ((session.pauseDuration ?? 0) > ctx.cfg.maxPauseSeconds) return invalid("paused", y);
   if (isSessionWarmup(run, ctx.sessionGroup, ctx.cfg)) return invalid("warmup", y);
   return null;

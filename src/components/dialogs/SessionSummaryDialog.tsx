@@ -27,6 +27,7 @@ const REASON_KEYS: Record<InvalidReason, Key> = {
   no_score: "session.summary.reason.noScore",
   off_center_unadjustable: "session.summary.reason.offCenter",
   manual_excluded: "session.summary.reason.manual",
+  incomplete: "session.summary.reason.incomplete",
 };
 
 export function SessionSummaryDialog({ open, onClose, summary, live, onEnd }: SessionSummaryDialogProps) {

@@ -1,6 +1,6 @@
 import type { Task } from "../types.ts";
 import { groupTrainingSessions, sessionKey, type RunRef } from "./sessions.ts";
-import { clamp, invNormCdf, median, robustSigma, theilSenSlope } from "./stats.ts";
+import { clamp, invNormCdf, median, robustSigma, sessionValueBias, theilSenSlope } from "./stats.ts";
 import { fitSensAdjust, type SensAdjustModel } from "./sens-adjust.ts";
 import { classifyRun, DEFAULT_VALIDITY, type InvalidReason, type RunValidity, type ValidityConfig } from "./validity.ts";
 
@@ -113,7 +113,9 @@ export function computeSkill(
   const invalidCounts: Partial<Record<InvalidReason, number>> = {};
   const points: SkillPoint[] = [];
   let pb: number | null = null;
-  for (const r of taskRuns) if (r.session.pb > 0 && (pb === null || r.session.pb > pb)) pb = r.session.pb;
+  // Records exclude unfinished runs (runCompleted === false).
+  for (const r of taskRuns)
+    if (r.session.runCompleted !== false && r.session.pb > 0 && (pb === null || r.session.pb > pb)) pb = r.session.pb;
 
   let mu: number | null = null;
   let updates = 0;
@@ -160,8 +162,16 @@ export function computeSkill(
 
     // 2. σ rolante (só runs anteriores) e 3-4. meta antes da sessão
     const sigma = estimateSigma(residuals);
+    // Debiased session value for the mu update only: s (median of the top
+    // min(3, n) valid log-scores) sits sigma * E(n) above mu in expectation,
+    // which inflated mu and dropped the realized hit rate below the nominal
+    // successProb. sessionValue (displayed) stays the raw s. For n < 3 the
+    // bias is 0 and wS already down-weights the update; the first session
+    // starts from the debiased value. Rust still only discounts the target
+    // (via muEff in targetFrom); the update stays anchored to muBefore.
+    const sAdj = s - sigma * sessionValueBias(n);
     const first = mu === null;
-    const muBefore = first ? s : mu!;
+    const muBefore = first ? sAdj : mu!;
     const { target, stretch } = targetFrom(muBefore, sigma, gapDays, targetCfg);
 
     // 5. hit
@@ -170,10 +180,10 @@ export function computeSkill(
     // 6. atualização
     let muAfter: number;
     if (first) {
-      muAfter = s;
+      muAfter = sAdj;
     } else {
       const alpha = (updates < 5 ? 0.3 : 0.18) * wS;
-      const sClamped = clamp(s, muBefore - 2.5 * sigma, muBefore + 2.5 * sigma);
+      const sClamped = clamp(sAdj, muBefore - 2.5 * sigma, muBefore + 2.5 * sigma);
       muAfter = muBefore + alpha * (sClamped - muBefore);
     }
     mu = muAfter;

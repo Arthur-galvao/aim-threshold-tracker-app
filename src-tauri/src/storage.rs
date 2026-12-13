@@ -392,7 +392,7 @@ mod tests {
                 name: "Task".into(),
                 category: "Clicking".into(),
                 subcategory: "Precision".into(),
-                intent_cue: None,
+                intent_cue: None, source: None, scenario_key: None,
                 sessions: vec![],
             }],
             playlists: vec![],
@@ -410,7 +410,7 @@ mod tests {
                     name: "Task A".into(),
                     category: "Clicking".into(),
                     subcategory: "Precision".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "sess_dupe".into(),
@@ -428,7 +428,7 @@ mod tests {
                     name: "Task B".into(),
                     category: "Clicking".into(),
                     subcategory: "Precision".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "sess_dupe".into(),

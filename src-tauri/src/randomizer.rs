@@ -294,6 +294,17 @@ pub fn parse_rawaccel_live_values(json_content: &str) -> Result<RawaccelLiveValu
     Ok((out_dpi, scale_whole, scale_vert))
 }
 
+/// Base Output DPI for scaling: the backup's original Output DPI when valid,
+/// else the configured mouse DPI. Using the backup preserves the user's own
+/// Output/mouse ratio, so mult=1.0 leaves their effective sens untouched and
+/// the reported cm/360 (base_cm / mult) stays correct when it differs.
+pub fn effective_base_output_dpi(backup: &RawAccelBackup, mouse_dpi: f64) -> Option<f64> {
+    backup
+        .output_dpi
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .or_else(|| Some(mouse_dpi).filter(|d| d.is_finite() && *d > 0.0))
+}
+
 /// Aplica o multiplicador via "Output DPI" (base do backup * mult). O campo "scale" e ignorado
 /// pelo RawAccel no modo noaccel, entao ele so e devolvido ao valor do backup (cura valores antigos).
 pub fn apply_scale_to_rawaccel_json(json_content: &str, backup: &RawAccelBackup, mouse_dpi: f64, mult: f64) -> Result<String, String> {
@@ -309,9 +320,8 @@ pub fn apply_scale_to_rawaccel_json(json_content: &str, backup: &RawAccelBackup,
         .get_mut(0)
         .ok_or_else(|| err("rawaccel_no_profile"))?;
 
-    let base_dpi = Some(mouse_dpi)
-        .filter(|d| *d > 0.0)
-        .ok_or_else(|| err("mouse_dpi_invalid"))?;
+    let base_dpi =
+        effective_base_output_dpi(backup, mouse_dpi).ok_or_else(|| err("mouse_dpi_invalid"))?;
 
     if let Some(obj) = first_profile.as_object_mut() {
         obj.insert("Output DPI".to_string(), serde_json::json!((base_dpi * mult * 100.0).round() / 100.0));
@@ -458,7 +468,9 @@ pub fn update_and_apply_scale(app: &AppHandle, rawaccel_dir: &Path, mult: f64, m
     let updated_content = apply_scale_to_rawaccel_json(&content, &backup, mouse_dpi, mult)?;
     storage::atomic_write(&settings_path, updated_content.as_bytes())?;
 
-    backup.last_written_output_dpi = Some((mouse_dpi * mult * 100.0).round() / 100.0);
+    // Must match what apply_scale_to_rawaccel_json wrote: backup base * mult.
+    backup.last_written_output_dpi = effective_base_output_dpi(&backup, mouse_dpi)
+        .map(|base| (base * mult * 100.0).round() / 100.0);
     backup.last_written_scale = Some(mult);
     storage::save_rawaccel_backup(app, &backup)?;
     run_writer(rawaccel_dir)
@@ -830,6 +842,62 @@ mod tests {
         assert_eq!(prof["Acceleration"].as_f64(), Some(0.05));
         assert_eq!(prof["Whole or horizontal accel parameters"]["scale"].as_f64(), Some(1.0));
         assert_eq!(prof["Vertical accel parameters"]["scale"].as_f64(), Some(1.0));
+    }
+
+    #[test]
+    fn apply_scale_uses_backup_output_dpi_not_mouse_dpi() {
+        // User setup: mouse 800 DPI but RawAccel Output DPI 1600 (2x multiplier baked in).
+        // At mult=1.0 the written Output DPI must stay 1600 (effective sens unchanged),
+        // and at other mults it must scale from 1600, not from 800.
+        let raw_json = r#"{"profiles":[{"Output DPI":1600.0}]}"#;
+        let backup = RawAccelBackup {
+            output_dpi: Some(1600.0),
+            scale_whole: None,
+            scale_vert: None,
+            last_written_output_dpi: None,
+            last_written_scale: None,
+            saved_at: String::new(),
+        };
+        let out_at = |mult: f64| -> f64 {
+            let transformed =
+                apply_scale_to_rawaccel_json(raw_json, &backup, 800.0, mult).expect("apply ok");
+            let v: serde_json::Value = serde_json::from_str(&transformed).unwrap();
+            v["profiles"][0]["Output DPI"].as_f64().unwrap()
+        };
+        assert_eq!(out_at(1.0), 1600.0);
+        assert_eq!(out_at(1.25), 2000.0);
+        assert_eq!(out_at(0.8), 1280.0);
+        assert_eq!(effective_base_output_dpi(&backup, 800.0), Some(1600.0));
+    }
+
+    #[test]
+    fn apply_scale_falls_back_to_mouse_dpi_when_backup_output_invalid() {
+        let raw_json = r#"{"profiles":[{"Output DPI":999.0}]}"#;
+        for bad in [None, Some(0.0), Some(-800.0), Some(f64::NAN)] {
+            let backup = RawAccelBackup {
+                output_dpi: bad,
+                scale_whole: None,
+                scale_vert: None,
+                last_written_output_dpi: None,
+                last_written_scale: None,
+                saved_at: String::new(),
+            };
+            assert_eq!(effective_base_output_dpi(&backup, 800.0), Some(800.0), "backup={bad:?}");
+            let transformed =
+                apply_scale_to_rawaccel_json(raw_json, &backup, 800.0, 1.0).expect("apply ok");
+            let v: serde_json::Value = serde_json::from_str(&transformed).unwrap();
+            assert_eq!(v["profiles"][0]["Output DPI"].as_f64(), Some(800.0));
+        }
+        // Both invalid -> error, never a guessed base.
+        let backup = RawAccelBackup {
+            output_dpi: None,
+            scale_whole: None,
+            scale_vert: None,
+            last_written_output_dpi: None,
+            last_written_scale: None,
+            saved_at: String::new(),
+        };
+        assert!(apply_scale_to_rawaccel_json(raw_json, &backup, 0.0, 1.0).is_err());
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub fn parse_stats_file_with_fallback_dpi(path: &Path, fallback_dpi: f64) -> Opt
         avg_fps: stat_num(&summary, &["avgfps"]),
         game_version: stat_str(&summary, &["gameversion"]),
         hash: stat_str(&summary, &["hash"]),
+        ..Default::default()
     };
 
     let default_dpi = if fallback_dpi > 0.0 { fallback_dpi } else { 800.0 };

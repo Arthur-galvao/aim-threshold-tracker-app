@@ -65,6 +65,39 @@ pub struct Session {
     pub run_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    // --- central-aim-run v1 (optional; absent on legacy runs) ---
+    /// Stable scenario id from the trainer file; identity is (trainer, scenarioKey).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario_key: Option<String>,
+    /// `false` = unfinished run: stored, but excluded from targets/records/skill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_completed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aim_misses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movement_misses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ad_presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ad_clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub da_presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub da_clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_reversal_to_shot_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlaps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_game_sens: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -78,6 +111,12 @@ pub struct Task {
     /// Cue de intenção do treino (Plano 07, T7.1). Máx. `MAX_INTENT_CUE_CHARS`; ausente/vazio = sem cue.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intent_cue: Option<String>,
+    /// Trainer source for central-aim-run tasks (e.g. "openvaim"); with
+    /// `scenario_key` forms the scenario identity. Absent on legacy tasks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scenario_key: Option<String>,
 }
 
 /// Tamanho máximo (em caracteres) de `Task.intent_cue`; o Rust trunca.
@@ -185,6 +224,33 @@ pub struct RunStats {
     pub game_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    // --- central-aim-run v1 metrics (absent on KovaaK/Aim Lab runs) ---
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aim_misses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub movement_misses: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ad_presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ad_clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub da_presented: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub da_clean_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub median_reversal_to_shot_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlaps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p1_fps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_game_sens: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -195,11 +261,21 @@ pub struct KovaakRun {
     pub fov: f64,
     pub datetime: String,
     pub source_file: String,
-    /// "kovaak" | "aimlab"
+    /// "kovaak" | "aimlab" | trainer id for central-aim-run sources (any non-empty string)
     #[serde(default)]
     pub game: String,
     #[serde(default)]
     pub stats: RunStats,
+    /// Older `source_file` keys under which this same run may already be stored
+    /// (e.g. legacy Aim Lab keys before playId-based keys). Transport-only:
+    /// never persisted on the Session itself.
+    #[serde(default)]
+    pub source_file_aliases: Vec<String>,
+    /// When true, the store may also recognise this run by content
+    /// (scenario + score + datetime + sens) so imports stored under older
+    /// index-based keys are not duplicated.
+    #[serde(default)]
+    pub dedupe_by_content: bool,
     /// Snapshot do randomizer no momento da run (do ledger de sens; Plano 03/05).
     #[serde(default)]
     pub sens_role: Option<String>,
@@ -209,6 +285,12 @@ pub struct KovaakRun {
     pub lattice_k: Option<i32>,
     #[serde(default)]
     pub run_mode: Option<String>,
+    /// Stable scenario id (central-aim-run `scenarioKey`); identity with `game` (trainer).
+    #[serde(default)]
+    pub scenario_key: Option<String>,
+    /// `Some(false)` = unfinished run (stored, excluded from skill/records).
+    #[serde(default)]
+    pub completed: Option<bool>,
 }
 
 fn default_spread_percent() -> f64 {
@@ -657,6 +739,68 @@ mod serde_default_tests {
         let pl: Playlist =
             serde_json::from_str(r#"{"id":"p","name":"n","items":[],"createdAt":"x"}"#).unwrap();
         assert!(!pl.is_measurement);
+    }
+
+    #[test]
+    fn old_format_fixture_roundtrips_with_new_fields_absent() {
+        // Pre-central-aim-run saved data: no source/scenarioKey on tasks and
+        // no central fields on sessions. Must load unchanged and round-trip.
+        let old_json = r#"{
+            "schemaVersion": 2,
+            "activeTaskId": "t1",
+            "tasks": [
+                {
+                    "id": "t1",
+                    "name": "VT Pasu",
+                    "category": "Click Timing",
+                    "subcategory": "Precision",
+                    "sessions": [
+                        {
+                            "id": "s1",
+                            "date": "2026-10-12",
+                            "sens": 40.0,
+                            "pb": 1000.0,
+                            "threshold": 0.0,
+                            "sourceFile": "x.csv",
+                            "game": "kovaak"
+                        },
+                        {
+                            "id": "s2",
+                            "date": "2026-10-13",
+                            "sens": 42.5,
+                            "pb": 900.0,
+                            "threshold": 950.0
+                        }
+                    ]
+                }
+            ],
+            "playlists": []
+        }"#;
+        let parsed: AppData = serde_json::from_str(old_json).expect("old-format data must load");
+        assert_eq!(parsed.tasks.len(), 1);
+        assert_eq!(parsed.tasks[0].source, None);
+        assert_eq!(parsed.tasks[0].scenario_key, None);
+        let s = &parsed.tasks[0].sessions[0];
+        assert_eq!(s.scenario_key, None);
+        assert_eq!(s.run_completed, None);
+        assert_eq!(s.presented, None);
+        assert_eq!(s.clean_hits, None);
+        assert_eq!(s.median_reversal_to_shot_ms, None);
+        assert_eq!(s.p1_fps, None);
+        assert_eq!(s.in_game_sens, None);
+        assert_eq!(s.game.as_deref(), Some("kovaak"));
+
+        // Round-trip: serialize and re-parse; data is stable and new fields
+        // stay absent (skip_serializing_if None).
+        let encoded = serde_json::to_string(&parsed).unwrap();
+        assert!(!encoded.contains("scenarioKey"), "absent fields must not be emitted: {encoded}");
+        assert!(!encoded.contains("runCompleted"));
+        let reparsed: AppData = serde_json::from_str(&encoded).expect("round-trip must parse");
+        assert_eq!(reparsed.tasks[0].name, "VT Pasu");
+        assert_eq!(reparsed.tasks[0].sessions.len(), 2);
+        assert_eq!(reparsed.tasks[0].sessions[0].pb, 1000.0);
+        assert_eq!(reparsed.tasks[0].sessions[1].threshold, 950.0);
+        assert_eq!(serde_json::to_string(&reparsed).unwrap(), encoded);
     }
 
     #[test]
