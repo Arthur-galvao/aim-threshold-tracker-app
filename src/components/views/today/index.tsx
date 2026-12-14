@@ -1,50 +1,23 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import {
-  ArrowCounterClockwise,
-  ArrowsClockwise,
-  Bell,
-  BellSlash,
   Check,
   CheckCircle,
-  FolderOpen,
-  Pause,
+  Diamond,
   Play,
-  Playlist as PlaylistIcon,
-  Plus,
-  Shield,
-  ShieldCheck,
-  SlidersHorizontal,
   Sparkle,
-  SpeakerHigh,
-  SpeakerSlash,
-  Target,
   WarningCircle,
+  X,
 } from "@phosphor-icons/react";
-import {
-  Button,
-  Popover,
-  PopoverPopup,
-  PopoverPortal,
-  PopoverPositioner,
-  PopoverTrigger,
-  Tooltip,
-  TooltipProvider,
-} from "@/components/ui";
+import { Switch, Tooltip, TooltipProvider } from "@/components/ui";
 import { useApp } from "@/hooks/useAppData";
-import { useGame } from "@/hooks/useGame";
-import type { MissionState, WindowDay } from "@/lib/game";
+import { useLoop } from "@/hooks/useLoop";
+import type { LoopDay, LoopRound, ShotVerdict } from "@/lib/loop";
 import { useI18n, type Key, type Lang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { BossEntity } from "./BossEntity";
-import { CelebrationBanner } from "./CelebrationBanner";
-import { CoachCard } from "./CoachCard";
-import { FlameIcon } from "./FlameIcon";
-import { GameOnboardingDialog } from "./GameOnboardingDialog";
-import { InsightsCard } from "./InsightsCard";
+import { LoopBossCard } from "./LoopBossCard";
 
 export interface TodayViewProps {
-  onOpenPlaylists: () => void;
-  onOpenManualSession: () => void;
+  animationsActive?: boolean;
   className?: string;
 }
 
@@ -53,14 +26,6 @@ const WEEKDAY_LABELS: Record<Lang, readonly string[]> = {
   en: ["S", "M", "T", "W", "T", "F", "S"],
 };
 
-function formatDayShort(dayKey: string, lang: Lang): string {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
-  if (!m) return dayKey;
-  const d = m[3];
-  const mo = m[2];
-  return lang === "pt" ? `${d}/${mo}` : `${mo}/${d}`;
-}
-
 function weekdayInitial(dayKey: string, lang: Lang): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
   if (!m) return "";
@@ -68,311 +33,304 @@ function weekdayInitial(dayKey: string, lang: Lang): string {
   return WEEKDAY_LABELS[lang][dt.getUTCDay()] ?? "";
 }
 
-function formatMissionText(
-  mission: MissionState,
-  t: (key: Key, params?: Record<string, string | number>) => string,
-): { title: string; progressText: string } {
-  const params: Record<string, string | number> = {};
-  for (const [k, v] of Object.entries(mission.params)) {
-    params[k] = k === "rate" ? Math.round(v * 100) : v;
-  }
-  const title = t(mission.i18nKey as Key, params);
-
-  const { current, target } = mission.progress;
-  let progressText: string;
-  if ("rate" in mission.params) {
-    progressText = `${Math.round(current * 100)}% / ${Math.round(target * 100)}%`;
-  } else if ("minutes" in mission.params) {
-    progressText = `${current.toFixed(1)} / ${target} min`;
-  } else {
-    progressText = `${Math.min(Math.round(current), target)} / ${target}`;
-  }
-  return { title, progressText };
+function formatDayShort(dayKey: string, lang: Lang): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+  if (!m) return dayKey;
+  return lang === "pt" ? `${m[3]}/${m[2]}` : `${m[2]}/${m[3]}`;
 }
 
-export function TodayView({
-  onOpenPlaylists,
-  onOpenManualSession,
-  className,
-}: TodayViewProps) {
+function formatClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatMinutes(ms: number, lang: Lang): string {
+  const mins = ms / 60_000;
+  const val = mins >= 10 ? Math.round(mins).toString() : mins.toFixed(1);
+  return lang === "pt" ? val.replace(".", ",") : val;
+}
+
+function formatScore(score: number, lang: Lang): string {
+  const rounded = Math.round(score);
+  return rounded.toLocaleString(lang === "pt" ? "pt-BR" : "en-US");
+}
+
+function formatPoints(value01: number, lang: Lang): string {
+  const pts = Math.max(0, value01 * 100);
+  const str = pts.toFixed(1);
+  return lang === "pt" ? str.replace(".", ",") : str;
+}
+
+function formatCoachSentence(
+  shots: ShotVerdict,
+  lang: Lang,
+  t: (key: Key, params?: Record<string, string | number>) => string,
+): string {
+  if (shots.kind === "insufficient") {
+    return t("loop.coach.insufficient", { needed: shots.needed });
+  }
+  const pts = formatPoints(shots.movementCeiling.value, lang);
+  if (shots.kind === "aim") {
+    return t("loop.coach.aim", { pts });
+  }
+  if (shots.kind === "movement") {
+    return t("loop.coach.movement", { pts });
+  }
+  return t("loop.coach.unclear", { n: shots.firstShots, pts });
+}
+
+/** Best score per scenario: bars compare a round with the person's own best there. */
+function bestScores(rounds: readonly LoopRound[]): Map<string, number> {
+  const best = new Map<string, number>();
+  for (const r of rounds) {
+    const key = `${r.trainer}\n${r.scenarioKey}`;
+    if (r.score > (best.get(key) ?? 0)) best.set(key, r.score);
+  }
+  return best;
+}
+
+function RoundBarStrip({
+  rounds,
+  best,
+  recordIds,
+  recentRoundIds,
+  targetReached,
+  animationsActive,
+  waitingLabel,
+}: {
+  rounds: readonly LoopRound[];
+  best: ReadonlyMap<string, number>;
+  recordIds: ReadonlySet<string>;
+  recentRoundIds: ReadonlySet<string>;
+  targetReached: boolean;
+  animationsActive: boolean;
+  waitingLabel: string;
+}) {
+  // Show up to the latest 48 rounds so bars stay readable from 2-3 m on a 2nd monitor.
+  const visible = rounds.length > 48 ? rounds.slice(rounds.length - 48) : rounds;
+
+  if (visible.length === 0) {
+    return (
+      <div className="h-24 lg:h-28 short:!h-16 rounded-control liquid-well px-4 flex items-center justify-center">
+        <span className="text-sm font-medium text-text-secondary">{waitingLabel}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="h-24 lg:h-28 short:!h-16 rounded-control liquid-well px-3.5 pt-5 short:!pt-3 pb-2.5 short:!pb-2 flex items-end gap-1.5 overflow-hidden"
+      aria-label={`${rounds.length}`}
+    >
+      {visible.map((round) => {
+        const isRecord = recordIds.has(round.id);
+        const isNew = recentRoundIds.has(round.id);
+        const top = best.get(`${round.trainer}\n${round.scenarioKey}`) ?? 0;
+        const ratio = Math.max(0.12, top > 0 ? Math.min(1, round.score / top) : 0);
+        const pct = Math.round(ratio * 100);
+        return (
+          <div
+            key={round.id}
+            className="relative flex-1 min-w-[6px] max-w-[26px] h-full flex flex-col justify-end items-center"
+          >
+            {isRecord && (
+              <span
+                aria-hidden="true"
+                className="mb-1 text-amber drop-shadow-[0_0_6px_rgb(var(--amber-rgb)/0.8)] shrink-0"
+              >
+                <Diamond size={10} weight="fill" />
+              </span>
+            )}
+            <div
+              className={cn(
+                "w-full rounded-t-[5px] rounded-b-[2px] transition-[height,background-color] duration-300 ease-out",
+                isNew && animationsActive && "live-bar-enter",
+                isRecord
+                  ? "bg-amber ring-1 ring-white/55 shadow-[0_0_16px_rgb(var(--amber-rgb)/0.7)]"
+                  : targetReached
+                    ? "bg-emerald/85 shadow-[0_0_10px_rgb(var(--emerald-rgb)/0.35)]"
+                    : "bg-score/85 shadow-[0_0_10px_rgb(var(--score-rgb)/0.35)]",
+              )}
+              style={{ height: `${pct}%` }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function TodayView({ animationsActive = true, className }: TodayViewProps) {
   const { t, lang } = useI18n();
-  const { appData } = useApp();
+  const { clearAllData } = useApp();
   const {
-    loaded,
     state,
+    rounds,
     settings,
-    uiPrefs,
-    trainerPath,
+    isLive,
+    isDemoData,
     autostart,
-    isPausedNow,
-    pausedUntilDayKey,
-    canSwapMission,
-    celebration,
+    autostartDismissed,
+    dismissAutostartCard,
+    toggleAutostart,
     launching,
-    lastLaunchError,
-    nextScenarioKey,
-    effectiveMotion,
-    trainNow,
-    clearLaunchError,
-    dismissCelebration,
-    swapTodayMission,
-    pauseForDays,
-    resumeFromPause,
-    updatePlan,
-    skipOnboarding,
-    toggleSound,
-    toggleMotion,
-    toggleReminders,
-  } = useGame();
+    launchError,
+    launchAimpro,
+    launchValorant,
+    recentRoundIds,
+    hitEvent,
+  } = useLoop();
 
-  const [planDialogOpen, setPlanDialogOpen] = useState(false);
-  const [pauseMenuOpen, setPauseMenuOpen] = useState(false);
+  const { today, boss, last7, trainedIn7, weeklyGoal, shots } = state;
+  const mode: "idle" | "live" | "done" = isLive
+    ? "live"
+    : today.counted
+      ? "done"
+      : "idle";
 
-  const showFirstLaunchOnboarding = loaded && !uiPrefs.onboardingCompleted;
-  const dialogOpen = showFirstLaunchOnboarding || planDialogOpen;
-
-  const hasPlaylists = appData.playlists.length > 0;
-  const runsToday = state.today.countingRuns;
-  const remainingForSession = Math.max(0, 3 - runsToday);
-
-  // Single cue line tailored to the user's current moment (warm, calm, never shaming)
-  const cueLine = useMemo(() => {
-    if (isPausedNow && pausedUntilDayKey) {
-      return t("today.cuePaused", { date: formatDayShort(pausedUntilDayKey, lang) });
-    }
-    if (state.today.ready) {
-      return state.today.suggestStop ? t("today.ctaStopSub") : t("today.ctaReadySub");
-    }
-    if (state.boss.defeated && runsToday === 0) {
-      return t("today.cueBossDefeated");
-    }
-    if (runsToday === 0 && state.missedStreakBeforeToday >= 2) {
-      return t("today.cueComeback");
-    }
-    if (runsToday > 0 && runsToday < 3) {
-      return remainingForSession === 1
-        ? t("today.cueFloor", { n: 1 })
-        : t("today.cueFloorPlural", { n: remainingForSession });
-    }
-    if (!state.boss.defeated && state.boss.hpRemaining <= 3) {
-      return t("today.cueBossAlmost");
-    }
-    if (uiPrefs.routineCue.trim().length > 0) {
-      return t("today.cueRoutine", { cue: uiPrefs.routineCue.trim() });
-    }
-    return t("today.cueFresh");
-  }, [
-    isPausedNow,
-    pausedUntilDayKey,
-    lang,
-    state.today.ready,
-    state.today.suggestStop,
-    state.boss.defeated,
-    state.boss.hpRemaining,
-    state.missedStreakBeforeToday,
-    runsToday,
-    remainingForSession,
-    uiPrefs.routineCue,
-    t,
-  ]);
-
-  const xpSpan = state.xp.xpIntoLevel + state.xp.xpToNextLevel;
-  const xpRatio = xpSpan > 0 ? Math.min(1, state.xp.xpIntoLevel / xpSpan) : 0;
-
-  const missionDisplay = useMemo(
-    () => formatMissionText(state.mission, t),
-    [state.mission, t],
+  const recordIds = useMemo(
+    () => new Set(today.records.map((r) => r.roundId)),
+    [today.records],
   );
 
-  const hitEvent = useMemo(
-    () =>
-      celebration && celebration.diff.bossDamageDealt > 0
-        ? { id: celebration.id, damage: celebration.diff.bossDamageDealt }
-        : null,
-    [celebration],
+  const best = useMemo(() => bestScores(rounds), [rounds]);
+
+  const lastRecord = today.records.length > 0 ? today.records[today.records.length - 1]! : null;
+
+  const idleSentence = useMemo(() => {
+    if (today.activeMs > 0 && today.activeMs < 60_000) {
+      const remainingSec = Math.max(1, Math.ceil((60_000 - today.activeMs) / 1000));
+      return t("loop.idle.sentenceAlmost", { sec: remainingSec });
+    }
+    if (rounds.length === 0) {
+      return t("loop.idle.sentenceFirst", { min: settings.targetMinutes });
+    }
+    return t("loop.idle.sentence", { min: settings.targetMinutes });
+  }, [today.activeMs, rounds.length, settings.targetMinutes, t]);
+
+  const coachSentence = useMemo(
+    () => formatCoachSentence(shots, lang, t),
+    [shots, lang, t],
   );
 
-  // Show clear trainer notice when launch failed OR user skipped setup with no trainer configured
-  const showTrainerNotice =
-    lastLaunchError !== null || (loaded && !trainerPath && uiPrefs.onboardingCompleted);
+  const errorMessage = useMemo(() => {
+    if (!launchError) return null;
+    if (launchError === "not_found") return t("loop.error.not_found");
+    if (launchError === "valorant_running") return t("loop.error.valorant_running");
+    if (launchError === "aimpro_still_open") return t("loop.error.aimpro_still_open");
+    return t("loop.error.failed");
+  }, [launchError, t]);
 
-  const noticeTitleKey: Key =
-    lastLaunchError === "not_found"
-      ? "today.notFoundTitle"
-      : lastLaunchError === "failed"
-        ? "today.launchFailedTitle"
-        : "today.notConfiguredTitle";
-
-  const noticeDescKey: Key =
-    lastLaunchError === "not_found"
-      ? "today.notFoundDesc"
-      : lastLaunchError === "failed"
-        ? "today.launchFailedDesc"
-        : "today.notConfiguredDesc";
+  const showDemoBar = isDemoData && mode !== "live";
+  const showAutostartBar = !autostart && !autostartDismissed && mode !== "live";
+  const targetHitInLive = mode === "live" && today.targetReached;
+  const goalMet = trainedIn7 >= weeklyGoal;
 
   return (
     <TooltipProvider>
-      <div className={cn("flex flex-col gap-3.5 pb-2", className)}>
-        {/* Non-blocking Post-Run Celebration */}
-        <CelebrationBanner
-          celebration={celebration}
-          soundEnabled={uiPrefs.soundEnabled}
-          motionEnabled={effectiveMotion}
-          onDismiss={dismissCelebration}
-        />
+      <div
+        className={cn(
+          "h-full min-h-0 flex flex-col justify-center gap-2.5 max-w-[1180px] mx-auto w-full",
+          className,
+        )}
+      >
+        {/* One-line demo data notice (never clears by itself) */}
+        {showDemoBar && (
+          <div
+            role="status"
+            className="shrink-0 liquid-surface px-4 py-2 rounded-full flex items-center justify-between gap-3 border-amber-edge/50"
+          >
+            <div className="flex items-center gap-2 text-xs text-text-secondary min-w-0">
+              <Sparkle size={14} weight="duotone" className="text-amber shrink-0" />
+              <span className="truncate">{t("loop.demo.notice")}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm(t("settings.clearConfirm"))) {
+                  void clearAllData();
+                }
+              }}
+              className="shrink-0 text-xs font-semibold text-text-main hover:text-amber transition-colors cursor-pointer underline underline-offset-4 press"
+            >
+              {t("loop.demo.remove")}
+            </button>
+          </div>
+        )}
 
-        {/* 1. HERO ARENA STAGE — One dominant button, Weekly Boss (12 HP), One cue line */}
+        {/* ONE UNIFIED STAGE COMPOSITION (Idle / Live / Done) */}
         <section
-          aria-label={t("today.tabLabel")}
+          aria-label={t("nav.today")}
+          data-mode={mode}
+          data-target-reached={today.targetReached ? "true" : "false"}
           className={cn(
-            "liquid-surface liquid-interactive p-5 sm:p-6 overflow-hidden",
-            state.today.ready && "border-emerald-edge/60",
+            "liquid-surface liquid-interactive flex-1 min-h-0 flex flex-col justify-between p-5 sm:p-6 lg:p-7 short:!p-4 overflow-hidden transition-[border-color,box-shadow] duration-500",
+            targetHitInLive &&
+              "border-emerald-edge shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_0_42px_-12px_rgb(var(--emerald-rgb)/0.45)]",
+            mode === "done" && "border-emerald-edge/50",
           )}
         >
-          {/* Subtle atmospheric top sheen */}
+          {/* Atmospheric top edge highlight — shifts to emerald when target reached */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-px"
+            className="pointer-events-none absolute inset-x-0 top-0 h-[2px] transition-opacity duration-500"
             style={{
-              background: state.today.ready
-                ? "linear-gradient(90deg, transparent, rgb(var(--emerald-rgb) / 0.65), transparent)"
-                : "linear-gradient(90deg, transparent, rgb(var(--score-rgb) / 0.65), transparent)",
+              background:
+                targetHitInLive || mode === "done"
+                  ? "linear-gradient(90deg, transparent, rgb(var(--emerald-rgb) / 0.85), transparent)"
+                  : "linear-gradient(90deg, transparent, rgb(var(--score-rgb) / 0.7), transparent)",
             }}
           />
 
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-stretch">
-            {/* Left Stage: Cue + Dominant CTA */}
-            <div className="md:col-span-7 flex flex-col justify-between gap-5 min-w-0">
-              {/* Quiet top session progress + routine tag */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div
-                    className="flex items-center gap-1.5"
-                    aria-label={t("today.sessionPips", { n: Math.min(runsToday, 3) })}
-                  >
-                    {[0, 1, 2].map((idx) => {
-                      const done = runsToday > idx;
-                      return (
-                        <span
-                          key={idx}
-                          className={cn(
-                            "h-2.5 w-6 rounded-full transition-all duration-300",
-                            done
-                              ? idx === 0
-                                ? "bg-emerald shadow-[0_0_10px_rgb(var(--emerald-rgb)/0.55)]"
-                                : "bg-score shadow-[0_0_10px_rgb(var(--score-rgb)/0.5)]"
-                              : "bg-white/[0.08] border border-white/[0.08]",
-                          )}
-                        />
-                      );
-                    })}
-                  </div>
-                  <span className="text-xs font-mono tabular text-text-secondary">
-                    {t("today.sessionPips", { n: Math.min(runsToday, 3) })}
-                  </span>
-                </div>
+          {/* Ambient victory wash in Live Target Reached state */}
+          {targetHitInLive && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0"
+              style={{
+                background:
+                  "radial-gradient(62% 70% at 24% 38%, rgb(var(--emerald-rgb) / 0.16), transparent 72%)",
+              }}
+            />
+          )}
 
-                <div className="flex items-center gap-2">
-                  {isPausedNow && pausedUntilDayKey ? (
-                    <button
-                      type="button"
-                      onClick={() => void resumeFromPause()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-soft text-amber border border-amber-edge text-[11px] font-medium cursor-pointer press"
-                    >
-                      <Pause size={11} weight="fill" />
-                      <span>
-                        {t("today.controls.pausedBadge", {
-                          date: formatDayShort(pausedUntilDayKey, lang),
-                        })}
-                      </span>
-                      <span className="underline underline-offset-2 ml-0.5">
-                        {t("today.controls.resume")}
-                      </span>
-                    </button>
-                  ) : (
-                    uiPrefs.routineCue.trim() && (
-                      <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full liquid-well text-[11px] text-text-secondary max-w-[230px] truncate">
-                        <span className="truncate">
-                          {t("today.routineTag", { cue: uiPrefs.routineCue.trim() })}
-                        </span>
-                        {settings.reminderTimeLocal && (
-                          <span className="font-mono tabular text-text-faint shrink-0">
-                            · {settings.reminderTimeLocal}
-                          </span>
-                        )}
-                      </span>
-                    )
-                  )}
-                </div>
-              </div>
+          {/* MAIN 2-COLUMN STAGE: Left Action/Telemetry + Right Boss */}
+          <div className="relative z-10 flex-1 min-h-0 grid grid-cols-1 md:grid-cols-12 gap-5 lg:gap-7 items-stretch">
+            {/* LEFT COLUMN */}
+            <div className="md:col-span-7 flex flex-col justify-center min-w-0">
+              {mode === "idle" && (
+                <div className="space-y-6 my-auto">
+                  <h1 className="text-2xl sm:text-3xl lg:text-[34px] font-semibold tracking-tight text-text-main leading-[1.16] max-w-[24ch]">
+                    {idleSentence}
+                  </h1>
 
-              {/* Main Cue + Dominant Button */}
-              <div className="space-y-5 my-auto py-1">
-                {state.today.ready ? (
-                  /* Calm, satisfying "Pronto por hoje" state after 3 runs */
-                  <div className="space-y-4">
-                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-soft text-emerald border border-emerald-edge text-xs font-semibold">
-                      <CheckCircle size={15} weight="fill" />
-                      <span>{t("today.ctaReadyTitle")}</span>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      <h1 className="text-2xl sm:text-[28px] font-semibold tracking-tight text-text-main leading-tight">
-                        {t("today.ctaReadyTitle")}
-                      </h1>
-                      <p className="text-sm text-text-secondary max-w-[42ch] leading-relaxed">
-                        {cueLine}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        loading={launching}
-                        icon={<Play size={13} weight="fill" />}
-                        onClick={() => void trainNow()}
-                        className="rounded-full px-4"
-                      >
-                        {t("today.ctaMoreOne")}
-                      </Button>
-                    </div>
-                  </div>
-                ) : (
-                  /* Active invitation: one cue line + one dominant button */
-                  <div className="space-y-5">
-                    <h1 className="text-xl sm:text-[26px] font-semibold tracking-tight text-text-main leading-snug max-w-[30ch]">
-                      {cueLine}
-                    </h1>
-
-                    <div className="relative inline-flex flex-col items-start gap-2 w-full sm:w-auto">
-                      {/* Ambient breathing halo behind the primary game button */}
+                  <div className="flex flex-col items-start gap-3">
+                    <div className="relative inline-flex w-full sm:w-auto">
                       <div
                         aria-hidden="true"
                         className={cn(
                           "pointer-events-none absolute -inset-1.5 rounded-[22px] blur-lg",
-                          effectiveMotion && "cta-halo",
+                          animationsActive && "cta-halo",
                         )}
                         style={{
                           background:
                             "radial-gradient(60% 80% at 50% 50%, rgb(var(--score-rgb) / 0.42), transparent 80%)",
                         }}
                       />
-
                       <button
                         type="button"
-                        disabled={launching}
-                        onClick={() => void trainNow()}
+                        disabled={launching !== null}
+                        onClick={() => void launchAimpro()}
                         className={cn(
-                          "group relative z-10 inline-flex items-center justify-center gap-3.5 w-full sm:w-auto sm:min-w-[310px] min-h-[64px] sm:min-h-[68px] px-7 py-4 rounded-[18px]",
-                          "bg-score text-base font-bold text-base sm:text-lg tracking-tight cursor-pointer select-none overflow-hidden",
-                          "shadow-[inset_0_1px_1px_rgba(255,255,255,0.6),0_10px_28px_-6px_rgb(var(--score-rgb)/0.6)]",
-                          "hover:brightness-105 hover:shadow-[inset_0_1px_1px_rgba(255,255,255,0.75),0_14px_34px_-6px_rgb(var(--score-rgb)/0.72)]",
-                          "transition-[transform,filter,box-shadow] duration-150 ease-out active:scale-[0.97] disabled:opacity-60 disabled:pointer-events-none focus-visible:outline-none",
+                          "group relative z-10 inline-flex items-center justify-center gap-3.5 w-full sm:w-auto sm:min-w-[360px] min-h-[68px] sm:min-h-[74px] short:!min-h-[58px] px-7 py-4 short:!py-2.5 rounded-[18px]",
+                          "bg-score text-[#030712] font-bold text-[16px] sm:text-lg tracking-tight cursor-pointer select-none overflow-hidden",
+                          "shadow-[inset_0_1px_1px_rgba(255,255,255,0.6),0_12px_32px_-6px_rgb(var(--score-rgb)/0.6)]",
+                          "hover:brightness-105 hover:shadow-[inset_0_1px_1px_rgba(255,255,255,0.75),0_16px_36px_-6px_rgb(var(--score-rgb)/0.72)]",
+                          "transition-[transform,filter,box-shadow] duration-150 ease-out active:scale-[0.98] disabled:opacity-60 disabled:pointer-events-none focus-visible:outline-none",
                         )}
                       >
-                        {/* Specular hover sheen */}
                         <span
                           aria-hidden="true"
                           className="pointer-events-none absolute inset-0 -translate-x-full bg-gradient-to-r from-transparent via-white/30 to-transparent transition-transform duration-500 ease-out group-hover:translate-x-full"
@@ -381,209 +339,348 @@ export function TodayView({
                           <Play size={18} weight="fill" className="translate-x-[1px]" />
                         </span>
                         <span className="relative z-10">
-                          {launching
-                            ? t("today.ctaLaunching")
-                            : runsToday === 0
-                              ? t("today.ctaPrimary")
-                              : t("today.ctaContinue")}
+                          {launching === "aimpro"
+                            ? t("loop.idle.ctaOpening")
+                            : t("loop.idle.ctaPrimary", { min: settings.targetMinutes })}
                         </span>
                       </button>
+                    </div>
 
-                      {trainerPath && (
-                        <span className="text-[11px] text-text-faint pl-1 truncate max-w-full">
-                          {t("today.nextDrillLabel", { name: t(`today.drill.${nextScenarioKey}`) })}
+                    <button
+                      type="button"
+                      disabled={launching !== null}
+                      onClick={() => void launchValorant()}
+                      className="pl-1.5 text-sm font-medium text-text-secondary hover:text-text-main transition-colors cursor-pointer underline-offset-4 hover:underline disabled:opacity-50 focus-visible:outline-none"
+                    >
+                      {launching === "valorant"
+                        ? t("loop.idle.openingValorant")
+                        : t("loop.idle.onlyValorant")}
+                    </button>
+
+                    {errorMessage && (
+                      <div
+                        role="alert"
+                        className="inline-flex items-center gap-2 text-xs text-amber pt-0.5"
+                      >
+                        <WarningCircle size={14} weight="fill" className="shrink-0" />
+                        <span>{errorMessage}</span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {mode === "live" && (
+                <div className="flex flex-col justify-between gap-4 short:!gap-2 my-auto">
+                  {/* Top status row (<= 3 words) */}
+                  <div className="flex items-center justify-between gap-3">
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full text-sm font-bold tracking-wide uppercase",
+                        targetHitInLive
+                          ? "bg-emerald text-[#030712] shadow-[0_0_20px_rgb(var(--emerald-rgb)/0.5)]"
+                          : "bg-score-soft text-text-main border border-glass-edge-strong",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "h-2.5 w-2.5 rounded-full",
+                          targetHitInLive
+                            ? "bg-base"
+                            : "bg-score",
+                          !targetHitInLive && animationsActive && "live-dot-pulse",
+                        )}
+                      />
+                      <span>
+                        {targetHitInLive ? t("loop.live.targetDone") : t("loop.live.badge")}
+                      </span>
+                    </span>
+
+                    {lastRecord && (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-soft border border-amber-edge text-amber text-sm font-mono font-bold tabular">
+                        <Diamond size={12} weight="fill" />
+                        <span>
+                          {t("loop.live.lastRecord", {
+                            score: formatScore(lastRecord.score, lang),
+                          })}
+                        </span>
+                      </span>
+                    )}
+                  </div>
+
+                  {/* HUGE Active Time vs Target — legible from 2-3 m */}
+                  <div className="space-y-3">
+                    <div className="flex items-baseline gap-3 font-mono tabular leading-none">
+                      <span
+                        className={cn(
+                          "text-6xl sm:text-7xl lg:text-[78px] short:!text-[56px] font-bold tracking-tight",
+                          targetHitInLive ? "text-emerald" : "text-text-main",
+                        )}
+                      >
+                        {formatClock(today.activeMs)}
+                      </span>
+                      <span className="text-2xl sm:text-3xl font-semibold text-text-secondary">
+                        / {formatClock(today.targetMs)}
+                      </span>
+                    </div>
+
+                    <div
+                      role="progressbar"
+                      aria-label={t("loop.live.badge")}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={Math.round(today.progress * 100)}
+                      className="h-3.5 w-full rounded-full bg-white/[0.08] border border-white/[0.08] overflow-hidden"
+                    >
+                      <div
+                        className={cn(
+                          "h-full rounded-full transition-[width,background-color] duration-300 ease-out",
+                          targetHitInLive
+                            ? "bg-emerald shadow-[0_0_16px_rgb(var(--emerald-rgb)/0.65)]"
+                            : "bg-score shadow-[0_0_16px_rgb(var(--score-rgb)/0.55)]",
+                        )}
+                        style={{ width: `${Math.max(2, Math.round(today.progress * 100))}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Growing Round Strip: 1 bar per round (height = score / own best there) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-mono font-semibold text-text-secondary tabular">
+                      <span>
+                        {today.rounds.length === 1
+                          ? t("loop.live.roundOne")
+                          : t("loop.live.roundsCount", { n: today.rounds.length })}
+                      </span>
+                      {today.rounds.length > 0 && <span>{t("loop.live.barLegend")}</span>}
+                    </div>
+                    <RoundBarStrip
+                      rounds={today.rounds}
+                      best={best}
+                      recordIds={recordIds}
+                      recentRoundIds={recentRoundIds}
+                      targetReached={targetHitInLive}
+                      animationsActive={animationsActive}
+                      waitingLabel={t("loop.live.waiting")}
+                    />
+                  </div>
+
+                  {/* Target reached -> clear primary button to launch VALORANT */}
+                  {targetHitInLive && (
+                    <div className="pt-1 flex flex-wrap items-center gap-3">
+                      <button
+                        type="button"
+                        disabled={launching !== null}
+                        onClick={() => void launchValorant()}
+                        className={cn(
+                          "inline-flex items-center justify-center gap-3 min-h-[58px] short:!min-h-[46px] px-7 py-3.5 short:!py-2 rounded-[16px]",
+                          "bg-emerald text-[#030712] font-bold text-lg tracking-tight cursor-pointer select-none",
+                          "shadow-[inset_0_1px_1px_rgba(255,255,255,0.6),0_12px_30px_-6px_rgb(var(--emerald-rgb)/0.6)]",
+                          "hover:brightness-105 active:scale-[0.98] transition-[transform,filter] duration-150 focus-visible:outline-none",
+                        )}
+                      >
+                        <Play size={18} weight="fill" />
+                        <span>{t("loop.live.openValorant")}</span>
+                      </button>
+
+                      {errorMessage && (
+                        <span role="alert" className="text-xs font-medium text-amber">
+                          {errorMessage}
                         </span>
                       )}
                     </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Clear notice + fallback when openVaim is not configured / launch failed */}
-              {showTrainerNotice && (
-                <div
-                  role="status"
-                  className={cn(
-                    "liquid-well px-3.5 py-3 flex flex-col gap-2.5 border",
-                    lastLaunchError ? "border-amber-edge/60" : "border-glass-edge",
                   )}
-                >
-                  <div className="flex items-start gap-2.5">
-                    <WarningCircle
-                      size={16}
-                      weight="duotone"
-                      className={cn(
-                        "shrink-0 mt-0.5",
-                        lastLaunchError ? "text-amber" : "text-score",
-                      )}
-                    />
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold text-text-main">
-                        {t(noticeTitleKey)}
+                </div>
+              )}
+
+              {mode === "done" && (
+                <div className="flex flex-col justify-center gap-5 short:!gap-2.5 my-auto">
+                  {/* Calm status header + plain damageMaxed notice */}
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-soft text-emerald border border-emerald-edge text-xs font-semibold">
+                      <CheckCircle size={14} weight="fill" />
+                      <span>
+                        {today.targetReached ? t("loop.done.badgeTarget") : t("loop.done.badge")}
+                      </span>
+                    </span>
+                    {today.damageMaxed && (
+                      <span className="text-xs font-medium text-text-secondary">
+                        {t("loop.done.maxed")}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Today's Triad: Minutes, Rounds, Records */}
+                  <div className="grid grid-cols-3 gap-3">
+                    <div className="rounded-control liquid-well px-4 py-3.5 short:!py-2">
+                      <div className="text-xs text-text-secondary">{t("loop.done.active")}</div>
+                      <div className="mt-1 flex items-baseline gap-1 font-mono tabular">
+                        <span className="text-2xl sm:text-3xl font-bold text-text-main">
+                          {formatMinutes(today.activeMs, lang)}
+                        </span>
+                        <span className="text-xs text-text-secondary">min</span>
                       </div>
-                      <p className="text-[11px] text-text-secondary leading-snug mt-0.5">
-                        {t(noticeDescKey)}
-                      </p>
+                    </div>
+
+                    <div className="rounded-control liquid-well px-4 py-3.5 short:!py-2">
+                      <div className="text-xs text-text-secondary">{t("loop.done.rounds")}</div>
+                      <div className="mt-1 font-mono tabular text-2xl sm:text-3xl font-bold text-text-main">
+                        {today.rounds.length}
+                      </div>
+                    </div>
+
+                    <div className="rounded-control liquid-well px-4 py-3.5 short:!py-2">
+                      <div className="text-xs text-text-secondary">{t("loop.done.records")}</div>
+                      <div
+                        className={cn(
+                          "mt-1 font-mono tabular text-2xl sm:text-3xl font-bold",
+                          today.records.length > 0 ? "text-amber" : "text-text-main",
+                        )}
+                      >
+                        {today.records.length}
+                      </div>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pl-6">
-                    <Button
+                  {/* One Coach Sentence from ShotVerdict */}
+                  <div className="rounded-control liquid-well px-4 py-3.5 short:!py-2 border border-glass-edge">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-text-secondary">
+                      {t("loop.coach.label")}
+                    </div>
+                    <p className="mt-1 text-sm text-text-main leading-relaxed">
+                      {coachSentence}
+                    </p>
+                  </div>
+
+                  {/* Calm actions — playing more is welcome, never pushed */}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
                       type="button"
-                      variant="secondary"
-                      size="sm"
-                      icon={<FolderOpen size={13} />}
-                      onClick={() => {
-                        clearLaunchError();
-                        setPlanDialogOpen(true);
-                      }}
+                      disabled={launching !== null}
+                      onClick={() => void launchValorant()}
+                      className={cn(
+                        "inline-flex items-center justify-center gap-2.5 h-11 px-5 rounded-[14px]",
+                        "bg-score text-[#030712] font-bold text-sm tracking-tight cursor-pointer select-none",
+                        "shadow-[inset_0_1px_1px_rgba(255,255,255,0.55),0_8px_22px_-6px_rgb(var(--score-rgb)/0.5)]",
+                        "hover:brightness-105 active:scale-[0.98] transition-[transform,filter] duration-150 disabled:opacity-60 focus-visible:outline-none",
+                      )}
                     >
-                      {t("today.configureOpenVaim")}
-                    </Button>
-                    {hasPlaylists && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        icon={<PlaylistIcon size={13} />}
-                        onClick={onOpenPlaylists}
-                      >
-                        {t("today.fallbackPlaylist")}
-                      </Button>
+                      <Play size={15} weight="fill" />
+                      <span>
+                        {launching === "valorant"
+                          ? t("loop.idle.openingValorant")
+                          : t("loop.done.openValorant")}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={launching !== null}
+                      onClick={() => void launchAimpro()}
+                      className="inline-flex items-center justify-center gap-2 h-11 px-4 rounded-[14px] liquid-pill text-sm font-medium text-text-main cursor-pointer disabled:opacity-60 focus-visible:outline-none"
+                    >
+                      <span>
+                        {launching === "aimpro"
+                          ? t("loop.idle.ctaOpening")
+                          : t("loop.done.trainMore")}
+                      </span>
+                    </button>
+
+                    {errorMessage && (
+                      <span role="alert" className="text-xs font-medium text-amber">
+                        {errorMessage}
+                      </span>
                     )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      icon={<Plus size={13} />}
-                      onClick={onOpenManualSession}
-                    >
-                      {t("today.fallbackManual")}
-                    </Button>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Right Stage: Weekly Boss (12 HP) */}
-            <BossEntity
-              boss={state.boss}
-              motionEnabled={effectiveMotion}
+            {/* RIGHT COLUMN: Weekly Boss (same slot across Idle, Live, Done) */}
+            <LoopBossCard
+              boss={boss}
+              todayDamage={today.damage}
+              damageMaxed={today.damageMaxed}
+              live={mode === "live"}
+              motionEnabled={animationsActive}
               hitEvent={hitEvent}
               className="md:col-span-5"
             />
           </div>
-        </section>
 
-        {/* 2. QUIET SECONDARY STRIP — 7-day flame & shield, Level & XP, Today's Mission */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5">
-          {/* 2a. X of the last 7 days + Flame + Shield */}
-          <section
-            aria-label={t("today.habit.title")}
-            className="md:col-span-5 liquid-surface liquid-interactive p-4 flex flex-col justify-between gap-3.5"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <FlameIcon tier={state.flameTier} motionEnabled={effectiveMotion} />
-                <div className="min-w-0">
-                  <div className="text-[11px] text-text-faint font-medium leading-tight">
-                    {t("today.habit.title")}
-                  </div>
-                  <div className="flex items-baseline gap-2 flex-wrap">
-                    <span className="text-base lg:text-lg font-semibold font-mono tabular text-text-main leading-tight whitespace-nowrap">
-                      {t("today.habit.of7", { x: state.xOf7 })}
-                    </span>
-                    <span
-                      className={cn(
-                        "text-[11px] font-medium whitespace-nowrap",
-                        state.goalMet ? "text-emerald" : "text-text-faint",
-                      )}
-                    >
-                      {state.goalMet
-                        ? t("today.habit.goalMet")
-                        : t("today.habit.goal", { goal: state.weeklyGoal })}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Shield status pill */}
-              <Tooltip side="top" sideOffset={6} content={t("today.habit.shieldHint")}>
-                <div
+          {/* BOTTOM ANCHOR: 7-Day Rhythm Dots (shared across all 3 modes) */}
+          <div className="relative z-10 shrink-0 mt-4 pt-4 short:!mt-2.5 short:!pt-2.5 border-t border-edge flex items-center justify-between gap-4">
+            <div className="flex items-baseline gap-2.5 shrink-0">
+              <span className="font-mono tabular text-sm sm:text-[15px] font-semibold text-text-main">
+                {mode === "live"
+                  ? `${trainedIn7} / 7`
+                  : t("loop.dots.of7", { x: trainedIn7 })}
+              </span>
+              {mode !== "live" && (
+                <span
                   className={cn(
-                    "shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border",
-                    state.shieldAvailable
-                      ? "bg-score-soft text-score border-glass-edge-strong"
-                      : "liquid-well text-text-secondary border-glass-edge",
+                    "text-xs font-medium",
+                    goalMet ? "text-emerald" : "text-text-secondary",
                   )}
                 >
-                  {state.shieldAvailable ? (
-                    <ShieldCheck size={13} weight="fill" />
-                  ) : (
-                    <Shield size={12} weight="duotone" />
-                  )}
-                  <span className="whitespace-nowrap">
-                    {state.shieldAvailable
-                      ? t("today.habit.shieldReady")
-                      : t("today.habit.shieldRecharging", {
-                          n: state.shieldRechargeTrainedDays,
-                        })}
-                  </span>
-                </div>
-              </Tooltip>
+                  {goalMet
+                    ? t("loop.dots.goalMet")
+                    : t("loop.dots.goal", { goal: weeklyGoal })}
+                </span>
+              )}
             </div>
 
-            {/* 7-day tactile strip (shield days clearly distinct from trained days) */}
-            <div className="grid grid-cols-7 gap-1.5">
-              {state.window.map((day: WindowDay) => {
-                const isToday = day.dayKey === state.todayKey;
-                const statusLabel = day.trained
-                  ? t("today.habit.dayTrained")
-                  : day.shieldCovered
-                    ? t("today.habit.dayShield")
-                    : isToday
-                      ? t("today.habit.dayToday")
-                      : t("today.habit.dayOpen");
+            <div className="flex items-center gap-2 sm:gap-3">
+              {last7.map((day: LoopDay) => {
+                const isToday = day.dayKey === today.dayKey;
+                const partial = !day.counted && day.activeMs > 0;
+                const dayLabel = day.counted
+                  ? t("loop.dots.trained")
+                  : partial
+                    ? t("loop.dots.partial")
+                    : t("loop.dots.open");
                 return (
                   <Tooltip
                     key={day.dayKey}
-                    side="bottom"
+                    side="top"
                     sideOffset={6}
-                    content={`${formatDayShort(day.dayKey, lang)} · ${statusLabel}`}
+                    content={`${formatDayShort(day.dayKey, lang)} · ${dayLabel}`}
                   >
                     <div
-                      aria-label={`${formatDayShort(day.dayKey, lang)} ${statusLabel}`}
+                      aria-label={`${formatDayShort(day.dayKey, lang)} ${dayLabel}`}
                       className="flex flex-col items-center gap-1"
                     >
-                      <div
+                      <span
                         className={cn(
-                          "flex h-8 w-full items-center justify-center rounded-[10px] border transition-colors",
-                          day.trained
-                            ? "bg-emerald-soft border-emerald-edge text-emerald"
-                            : day.shieldCovered
-                              ? "bg-score-soft border-glass-edge-strong text-score"
+                          "flex h-7 w-7 sm:h-8 sm:w-8 short:!h-6 short:!w-6 items-center justify-center rounded-full border transition-colors",
+                          day.counted
+                            ? "bg-emerald-soft border-emerald-edge text-emerald shadow-[0_0_12px_rgb(var(--emerald-rgb)/0.28)]"
+                            : partial
+                              ? "bg-score-soft border-score/60 text-text-main"
                               : isToday
-                                ? "liquid-well border-score/60 text-text-secondary"
-                                : "liquid-well border-white/[0.05] text-text-faint/60",
+                                ? "liquid-well border-score/70 text-text-secondary"
+                                : "liquid-well border-white/[0.08] text-text-faint",
                         )}
                       >
-                        {day.trained ? (
+                        {day.counted ? (
                           <Check size={13} weight="bold" />
-                        ) : day.shieldCovered ? (
-                          <Shield size={13} weight="fill" />
                         ) : (
                           <span
                             className={cn(
-                              "h-1.5 w-1.5 rounded-full",
-                              isToday ? "bg-score/80" : "bg-white/15",
+                              "h-2 w-2 rounded-full",
+                              partial
+                                ? "bg-score"
+                                : isToday
+                                  ? "bg-score/75"
+                                  : "bg-white/20",
                             )}
                           />
                         )}
-                      </div>
+                      </span>
                       <span
                         className={cn(
                           "text-[10px] font-mono leading-none",
-                          isToday ? "text-text-main font-semibold" : "text-text-faint",
+                          isToday ? "text-text-main font-semibold" : "text-text-secondary",
                         )}
                       >
                         {weekdayInitial(day.dayKey, lang)}
@@ -593,269 +690,35 @@ export function TodayView({
                 );
               })}
             </div>
-          </section>
-
-          {/* 2b. XP & Level */}
-          <section
-            aria-label={t("today.xp.title")}
-            className="md:col-span-3 liquid-surface liquid-interactive p-4 flex flex-col justify-between gap-3"
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="text-[11px] text-text-faint font-medium">
-                  {t("today.xp.title")}
-                </div>
-                <div className="mt-0.5 text-lg font-semibold text-text-main leading-tight">
-                  {t("today.xp.level", { level: state.xp.level })}
-                </div>
-              </div>
-              <span className="px-2.5 py-1 rounded-full liquid-well text-xs font-mono tabular font-semibold text-score">
-                {t("today.xp.total", { xp: state.xp.total.toLocaleString() })}
-              </span>
-            </div>
-
-            <div className="space-y-1.5">
-              <div
-                role="progressbar"
-                aria-label={t("today.xp.level", { level: state.xp.level })}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(xpRatio * 100)}
-                className="h-2 w-full rounded-full bg-white/[0.07] overflow-hidden"
-              >
-                <div
-                  className="h-full rounded-full bg-score transition-[width] duration-300 ease-out"
-                  style={{ width: `${Math.max(4, Math.round(xpRatio * 100))}%` }}
-                />
-              </div>
-              <div className="text-[11px] text-text-faint font-mono tabular">
-                {t("today.xp.toNext", {
-                  xp: state.xp.xpToNextLevel,
-                  next: state.xp.level + 1,
-                })}
-              </div>
-            </div>
-          </section>
-
-          {/* 2c. Today's Mission + One Free Swap */}
-          <section
-            aria-label={t("today.mission.title")}
-            className={cn(
-              "md:col-span-4 liquid-surface liquid-interactive p-4 flex flex-col justify-between gap-3",
-              state.mission.done && "border-emerald-edge/60",
-            )}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-text-faint">
-                <Target
-                  size={13}
-                  weight="duotone"
-                  className={state.mission.done ? "text-emerald" : "text-score"}
-                />
-                <span>{t("today.mission.title")}</span>
-              </div>
-
-              {state.mission.done ? (
-                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald">
-                  <CheckCircle size={13} weight="fill" />
-                  {t("today.mission.done")}
-                </span>
-              ) : canSwapMission ? (
-                <Tooltip side="top" sideOffset={6} content={t("today.mission.swapHint")}>
-                  <button
-                    type="button"
-                    onClick={() => void swapTodayMission()}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full liquid-well text-[11px] text-text-secondary hover:text-text-main cursor-pointer press focus-visible:outline-none"
-                  >
-                    <ArrowsClockwise size={11} weight="bold" />
-                    <span>{t("today.mission.swap")}</span>
-                  </button>
-                </Tooltip>
-              ) : (
-                <span className="text-[11px] font-mono tabular text-text-faint">
-                  {state.mission.swapped
-                    ? t("today.mission.swapUsed")
-                    : t("today.mission.reward")}
-                </span>
-              )}
-            </div>
-
-            <p className="text-xs sm:text-[13px] font-medium text-text-main leading-snug">
-              {missionDisplay.title}
-            </p>
-
-            <div className="space-y-1.5">
-              <div
-                role="progressbar"
-                aria-label={missionDisplay.title}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(state.mission.progress.ratio * 100)}
-                className="h-2 w-full rounded-full bg-white/[0.07] overflow-hidden"
-              >
-                <div
-                  className={cn(
-                    "h-full rounded-full transition-[width] duration-300 ease-out",
-                    state.mission.done ? "bg-emerald" : "bg-score",
-                  )}
-                  style={{
-                    width: `${Math.round(state.mission.progress.ratio * 100)}%`,
-                  }}
-                />
-              </div>
-              <div className="flex items-center justify-between text-[11px] font-mono tabular text-text-faint">
-                <span>{missionDisplay.progressText}</span>
-                {!state.mission.done && <span>{t("today.mission.reward")}</span>}
-              </div>
-            </div>
-          </section>
-        </div>
-
-        {/* 3. CONTEXTUAL CARDS (hidden until there is real data) */}
-        <CoachCard
-          coach={state.coach}
-          launching={launching}
-          onStartSuggestedDrill={(key) => void trainNow(key)}
-        />
-
-        <InsightsCard insights={state.insights} />
-
-        {/* 4. QUIET UTILITY CONTROLS (Plan, Pause 1/7/30d, Sound, Motion, Reminders) */}
-        <footer className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-text-secondary">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setPlanDialogOpen(true)}
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full liquid-well hover:text-text-main transition-colors cursor-pointer press focus-visible:outline-none"
-            >
-              <SlidersHorizontal size={13} weight="bold" />
-              <span>{t("today.controls.plan")}</span>
-            </button>
-
-            {isPausedNow && pausedUntilDayKey ? (
-              <button
-                type="button"
-                onClick={() => void resumeFromPause()}
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-amber-soft text-amber border border-amber-edge cursor-pointer press focus-visible:outline-none"
-              >
-                <ArrowCounterClockwise size={13} weight="bold" />
-                <span>{t("today.controls.resume")}</span>
-              </button>
-            ) : (
-              <Popover open={pauseMenuOpen} onOpenChange={setPauseMenuOpen}>
-                <PopoverTrigger
-                  render={
-                    <button
-                      type="button"
-                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full liquid-well hover:text-text-main transition-colors cursor-pointer press focus-visible:outline-none"
-                    />
-                  }
-                >
-                  <Pause size={13} weight="bold" />
-                  <span>{t("today.controls.pause")}</span>
-                </PopoverTrigger>
-                <PopoverPortal>
-                  <PopoverPositioner side="top" align="start" sideOffset={8}>
-                    <PopoverPopup className="liquid-float w-60 p-2.5 shadow-float space-y-2">
-                      <p className="px-2 pt-0.5 text-[11px] text-text-secondary leading-snug">
-                        {t("today.controls.pauseDesc")}
-                      </p>
-                      <div className="flex flex-col gap-1">
-                        {([1, 7, 30] as const).map((days) => (
-                          <button
-                            key={days}
-                            type="button"
-                            onClick={() => {
-                              void pauseForDays(days);
-                              setPauseMenuOpen(false);
-                            }}
-                            className="w-full text-left px-2.5 py-1.5 rounded-control text-xs text-text-main hover:bg-surface-hover transition-colors cursor-pointer press"
-                          >
-                            {t(`today.controls.pause${days}` as Key)}
-                          </button>
-                        ))}
-                      </div>
-                    </PopoverPopup>
-                  </PopoverPositioner>
-                </PopoverPortal>
-              </Popover>
-            )}
           </div>
+        </section>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+        {/* One dismissible inline card: Start with Windows (replaces onboarding dialog) */}
+        {showAutostartBar && (
+          <div className="shrink-0 liquid-surface px-4 py-2.5 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Switch
+                checked={autostart}
+                onCheckedChange={(on) => void toggleAutostart(on)}
+                aria-label={t("loop.autostart.title")}
+              />
+              <div className="min-w-0 text-xs">
+                <span className="font-semibold text-text-main">
+                  {t("loop.autostart.title")}
+                </span>
+                <span className="text-text-secondary"> — {t("loop.autostart.desc")}</span>
+              </div>
+            </div>
             <button
               type="button"
-              aria-pressed={uiPrefs.soundEnabled}
-              onClick={() => void toggleSound()}
-              className={cn(
-                "inline-flex items-center gap-1.5 h-8 px-3 rounded-full border transition-colors cursor-pointer press focus-visible:outline-none",
-                uiPrefs.soundEnabled
-                  ? "liquid-well border-glass-edge text-text-main"
-                  : "liquid-well border-transparent text-text-faint",
-              )}
+              onClick={dismissAutostartCard}
+              aria-label={t("loop.autostart.dismiss")}
+              className="shrink-0 h-7 w-7 rounded-full flex items-center justify-center text-text-secondary hover:text-text-main hover:bg-surface-hover transition-colors cursor-pointer"
             >
-              {uiPrefs.soundEnabled ? <SpeakerHigh size={13} /> : <SpeakerSlash size={13} />}
-              <span>
-                {uiPrefs.soundEnabled
-                  ? t("today.controls.soundOn")
-                  : t("today.controls.soundOff")}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={uiPrefs.motionEnabled}
-              onClick={() => void toggleMotion()}
-              className={cn(
-                "inline-flex items-center gap-1.5 h-8 px-3 rounded-full border transition-colors cursor-pointer press focus-visible:outline-none",
-                uiPrefs.motionEnabled
-                  ? "liquid-well border-glass-edge text-text-main"
-                  : "liquid-well border-transparent text-text-faint",
-              )}
-            >
-              <Sparkle size={13} />
-              <span>
-                {uiPrefs.motionEnabled
-                  ? t("today.controls.motionOn")
-                  : t("today.controls.motionOff")}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={settings.remindersEnabled}
-              onClick={() => void toggleReminders()}
-              className={cn(
-                "inline-flex items-center gap-1.5 h-8 px-3 rounded-full border transition-colors cursor-pointer press focus-visible:outline-none",
-                settings.remindersEnabled
-                  ? "liquid-well border-glass-edge text-text-main"
-                  : "liquid-well border-transparent text-text-faint",
-              )}
-            >
-              {settings.remindersEnabled ? <Bell size={13} /> : <BellSlash size={13} />}
-              <span>
-                {settings.remindersEnabled
-                  ? t("today.controls.remindersOn")
-                  : t("today.controls.remindersOff")}
-              </span>
+              <X size={14} weight="bold" />
             </button>
           </div>
-        </footer>
-
-        {/* 30-Second Onboarding / Plan Editor */}
-        <GameOnboardingDialog
-          open={dialogOpen}
-          isFirstLaunch={showFirstLaunchOnboarding}
-          initialRoutineCue={uiPrefs.routineCue}
-          initialTime={settings.reminderTimeLocal}
-          initialWeeklyGoal={settings.weeklyGoal}
-          initialRemindersEnabled={settings.remindersEnabled}
-          initialAutostart={autostart}
-          initialTrainerPath={trainerPath}
-          onSave={updatePlan}
-          onSkip={skipOnboarding}
-          onClose={() => setPlanDialogOpen(false)}
-        />
+        )}
       </div>
     </TooltipProvider>
   );

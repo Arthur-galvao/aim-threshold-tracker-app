@@ -145,7 +145,11 @@ pub fn save_rawaccel_backup(app: &AppHandle, backup: &RawAccelBackup) -> Result<
 }
 
 /// Escrita atômica: grava em `<nome>.tmp` ao lado do destino, sincroniza e renomeia por cima.
+/// Uma escrita por vez: o `.tmp` tem nome fixo, e duas threads gravando o mesmo arquivo
+/// publicariam o conteúdo pela metade uma da outra.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file_name = path
         .file_name()
         .ok_or_else(|| err_d("invalid_path", path.display()))?;
@@ -353,6 +357,26 @@ fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_writes_never_fail_or_mix() {
+        let dir = std::env::temp_dir().join(format!("atomic-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("same.json");
+        std::thread::scope(|scope| {
+            for n in 0..8u8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..15 {
+                        atomic_write(path, &vec![b'a' + n; 4096 + n as usize]).unwrap();
+                    }
+                });
+            }
+        });
+        let last = fs::read(&path).unwrap();
+        assert!(last.iter().all(|b| *b == last[0]) && last.len() == 4096 + (last[0] - b'a') as usize);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn sampler_state_roundtrip_and_invalid_is_default() {

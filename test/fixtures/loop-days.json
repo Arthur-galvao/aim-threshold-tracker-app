@@ -1,0 +1,20 @@
+{
+  "note": "Shared by the Rust and TypeScript day logic. Local wall-clock times in America/Sao_Paulo (UTC-3, no DST).",
+  "utcOffsetMinutes": -180,
+  "rounds": [
+    { "start": "2026-12-09T03:59:30", "durationMs": 20000, "completed": true },
+    { "start": "2026-12-09T03:59:50", "durationMs": 30000, "completed": true },
+    { "start": "2026-12-09T04:34:49", "durationMs": 29999, "completed": true },
+    { "start": "2026-12-09T04:40:00", "durationMs": 90000, "completed": false },
+    { "start": "2026-12-11T20:24:00", "durationMs": 59999, "completed": true },
+    { "start": "2026-12-12T00:32:00", "durationMs": 1, "completed": true },
+    { "start": "2026-12-13T12:00:00", "durationMs": null, "completed": true }
+  ],
+  "expectedActiveMs": {
+    "2026-12-08": 20000,
+    "2026-12-09": 59999,
+    "2026-12-11": 60000,
+    "2026-12-13": 60000
+  },
+  "expectedCounted": ["2026-12-11", "2026-12-13"]
+}

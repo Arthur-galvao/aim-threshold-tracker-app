@@ -29,6 +29,10 @@ pub const TRAINER_PATH_FILE: &str = "trainer_path.json";
 pub const VALORANT_IMAGE: &str = "VALORANT-Win64-Shipping.exe";
 /// Argument the autostart entry passes so the app starts hidden in the tray.
 pub const AUTOSTART_HIDDEN_ARG: &str = "--hidden";
+/// Argument a desktop shortcut passes for the "Jogar VALORANT" entry point:
+/// counted or cue-off opens the game, otherwise the train prompt (source
+/// "entry") shows — and the main window is never opened for it.
+pub const PLAY_ARG: &str = "--play";
 /// Per-user `Run` value name for autostart (no administrator rights needed).
 pub const AUTOSTART_VALUE_NAME: &str = "AimThresholdTracker";
 const AUTOSTART_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -348,20 +352,21 @@ pub fn tasklist_output_contains(output: &str, image_name: &str) -> bool {
 }
 
 /// Plain process-name listing only (no handles/hooks/memory access).
+/// Honors `AIM_TEST_PROCESS_PREFIX` like the cue snapshot (test builds use
+/// harmless dummy processes instead of the game's real image name).
 pub fn is_valorant_running() -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let prefix = std::env::var("AIM_TEST_PROCESS_PREFIX").unwrap_or_default();
+        let image = format!("{prefix}{VALORANT_IMAGE}");
         let mut cmd = Command::new("tasklist");
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         // CSV on purpose: the table format cuts image names at 25 characters,
         // which would hide VALORANT's 27-character name and disable the guard.
-        cmd.args(["/FI", &format!("IMAGENAME eq {VALORANT_IMAGE}"), "/NH", "/FO", "CSV"]);
+        cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH", "/FO", "CSV"]);
         if let Ok(output) = cmd.output() {
-            return tasklist_output_contains(
-                &String::from_utf8_lossy(&output.stdout),
-                VALORANT_IMAGE,
-            );
+            return tasklist_output_contains(&String::from_utf8_lossy(&output.stdout), &image);
         }
     }
     false
@@ -426,6 +431,15 @@ where
     S: AsRef<str>,
 {
     args.into_iter().any(|a| a.as_ref() == AUTOSTART_HIDDEN_ARG)
+}
+
+/// True when the process was started with the `--play` entry argument.
+pub fn has_play_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|a| a.as_ref() == PLAY_ARG)
 }
 
 pub fn parse_autostart_enabled(value: Option<&str>) -> bool {
@@ -640,16 +654,10 @@ fn fire_reminder_notification(app: &AppHandle, title: &str, body: &str) {
 // "Train now" (tray item; notification click where Windows allows it)
 // ---------------------------------------------------------------------------
 
-/// Opens the main window and emits `train_now` for `onTrainNow` listeners.
+/// Opens the main window (recreating it when destroyed to the tray) and
+/// emits `train_now` for `onTrainNow` listeners.
 pub fn emit_train_now(app: &AppHandle) {
-    if let Some(window) = app
-        .get_webview_window("main")
-        .or_else(|| app.webview_windows().values().next().cloned())
-    {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-    }
+    crate::show_main_window(app);
     let _ = app.emit("train_now", ());
 }
 

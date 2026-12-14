@@ -104,6 +104,93 @@ pub fn spawn_central_runs(app: AppHandle) -> Result<(), String> {
     })
 }
 
+/// Watches the AimPro replay folder for the whole life of the app. When the
+/// folder does not exist yet, look again every 60 s until it appears.
+pub fn spawn_aimpro(app: AppHandle) -> Result<(), String> {
+    let mut first_look = true;
+    thread::Builder::new()
+        .name("aimpro-watcher".into())
+        .spawn(move || loop {
+            let catch_up = !std::mem::replace(&mut first_look, false);
+            let dir = crate::aimpro::aimpro_replays_dir();
+            if dir.exists() && dir.is_dir() {
+                let (tx, rx) = mpsc::channel::<Event>();
+                let watcher = notify::recommended_watcher(
+                    move |res: Result<Event, notify::Error>| {
+                        if let Ok(event) = res {
+                            let _ = tx.send(event);
+                        }
+                    },
+                );
+                if let Ok(mut watcher) = watcher {
+                    if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                        // Rounds written while nothing was watching (the boot
+                        // import covers the first look).
+                        if catch_up {
+                            if let Err(e) = crate::aimpro::import_aimpro_runs(app.clone()) {
+                                eprintln!("[aimpro] catch-up import failed: {e}");
+                            }
+                        }
+                        let mut disconnected = false;
+                        loop {
+                            match rx.recv_timeout(Duration::from_secs(60)) {
+                                Ok(event) => handle_aimpro_event(&app, event),
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if !dir.exists() {
+                                        break;
+                                    }
+                                }
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        drop(watcher);
+                        if disconnected {
+                            thread::sleep(Duration::from_secs(60));
+                            continue;
+                        }
+                    } else {
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                } else {
+                    thread::sleep(Duration::from_secs(60));
+                }
+            } else {
+                thread::sleep(Duration::from_secs(60));
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| err_d("watcher_start_failed", e))
+}
+
+/// Live-import acceptance for AimPro replay files: create, rename-to and
+/// data-modify events (a round file is written at round end and may still
+/// be flushing when the first event lands; processing retries and dedupes).
+fn aimpro_event_accepted(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Create(_))
+        || matches!(
+            kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any))
+        )
+        || matches!(kind, EventKind::Modify(ModifyKind::Data(_)))
+}
+
+fn handle_aimpro_event(app: &AppHandle, event: Event) {
+    if !aimpro_event_accepted(&event.kind) {
+        return;
+    }
+    for path in event.paths {
+        if crate::aimpro::is_aimpro_replay_file(&path) {
+            let app = app.clone();
+            thread::spawn(move || {
+                let _ = crate::aimpro::process_new_aimpro_file(&app, &path);
+            });
+        }
+    }
+}
+
 fn watch_folder(dir: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Result<(), String> {
     let (tx, rx) = mpsc::channel::<Event>();
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {

@@ -20,6 +20,7 @@ import { SettingsRawaccelSection } from "./SettingsRawaccelSection";
 import { SettingsAutomationSection } from "./SettingsAutomationSection";
 import { SettingsTrainingSection } from "./SettingsTrainingSection";
 import { SettingsDataSection } from "./SettingsDataSection";
+import { SettingsTodaySection } from "./SettingsTodaySection";
 
 export interface SettingsDialogProps {
   open: boolean;
@@ -145,6 +146,8 @@ export function SettingsDialog({
 
           {/* Scrollable iOS settings sections */}
           <div className="flex-1 overflow-y-auto scroll-y p-6 space-y-6">
+            <SettingsTodaySection />
+
             <SettingsKovaakSection
               watcherStatus={watcherStatus}
               settingsPath={settingsPath}

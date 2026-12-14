@@ -98,6 +98,19 @@ pub struct Session {
     pub p1_fps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_game_sens: Option<f64>,
+    // --- AimPro first-shot metrics (absent on other trainers) ---
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shot_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shots_known: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shot_hits_known: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_first_shots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_first_shot_hits: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -251,6 +264,19 @@ pub struct RunStats {
     pub p1_fps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_game_sens: Option<f64>,
+    // --- AimPro first-shot metrics ---
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shot_hits: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shots_known: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_shot_hits_known: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_first_shots: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steady_first_shot_hits: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

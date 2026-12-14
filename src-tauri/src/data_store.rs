@@ -53,6 +53,11 @@ impl DataCore {
         self.revision.load(Ordering::SeqCst)
     }
 
+    /// Reads under the lock without cloning the whole store.
+    pub fn read<R>(&self, f: impl FnOnce(&AppData) -> R) -> R {
+        f(&self.data.read().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Cópia consistente `(revisão, dados)`: a revisão só muda com o lock de escrita,
     /// então lida sob o lock de leitura sempre corresponde aos dados clonados.
     pub fn snapshot(&self) -> (u64, AppData) {
@@ -383,6 +388,12 @@ fn session_from_run(run: &KovaakRun) -> Session {
         overlaps: run.stats.overlaps,
         p1_fps: run.stats.p1_fps,
         in_game_sens: run.stats.in_game_sens,
+        first_shots: run.stats.first_shots,
+        first_shot_hits: run.stats.first_shot_hits,
+        first_shots_known: run.stats.first_shots_known,
+        first_shot_hits_known: run.stats.first_shot_hits_known,
+        steady_first_shots: run.stats.steady_first_shots,
+        steady_first_shot_hits: run.stats.steady_first_shot_hits,
         ..Default::default()
     }
 }

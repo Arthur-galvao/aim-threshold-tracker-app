@@ -745,6 +745,37 @@
   animation: cta-halo-breathe 3.6s ease-in-out infinite;
 }
 
+@keyframes live-bar-pop {
+  from {
+    opacity: 0.25;
+    transform: scaleY(0.18);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+@keyframes live-dot-breathe {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.live-bar-enter {
+  transform-origin: bottom center;
+  animation: live-bar-pop 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.live-dot-pulse {
+  animation: live-dot-breathe 1.8s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .boss-anim-ad,
   .boss-anim-da,
@@ -755,6 +786,8 @@
   .boss-hit-active,
   .flame-alive,
   .cta-halo,
+  .live-bar-enter,
+  .live-dot-pulse,
   .backdrop-drift {
     animation: none !important;
   }
