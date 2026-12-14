@@ -14,6 +14,8 @@ mod aimlab;
 mod aimpro;
 mod central_run;
 mod cue;
+pub mod match_replay;
+mod match_store;
 mod game_backend;
 mod loop_state;
 pub mod sampler;
@@ -70,6 +72,8 @@ pub struct AppState {
     pub keep_alive: AtomicBool,
     /// True only after the tray Quit item was chosen (allows exit).
     pub quitting: AtomicBool,
+    /// Downloaded match summaries + chosen player subjects (`matches.json`).
+    pub match_store: Mutex<match_store::MatchStore>,
 }
 
 /// Builds the main window when it does not exist (light tray: the window is
@@ -746,6 +750,10 @@ pub fn run() {
                 .map(|dir| loop_state::load_loop_settings_at(&dir))
                 .unwrap_or_default();
 
+            let initial_match_store = storage::data_dir(app.handle())
+                .map(|dir| match_store::load_store_at(&dir))
+                .unwrap_or_default();
+
             app.manage(AppState {
                 data: core,
                 persister,
@@ -772,6 +780,7 @@ pub fn run() {
                 prompt_log_pending: Mutex::new(None),
                 keep_alive: AtomicBool::new(false),
                 quitting: AtomicBool::new(false),
+                match_store: Mutex::new(initial_match_store),
             });
 
             // Backfill dos CSVs (passo c da migração v2) fora do caminho de boot: parse em thread,
@@ -813,6 +822,7 @@ pub fn run() {
                 eprintln!("[aimpro] watcher falhou: {e}");
             }
             cue::spawn_cue_thread(app.handle().clone(), game_backend::has_play_arg(std::env::args()));
+            match_store::spawn_worker(app.handle().clone());
 
             if is_randomizer_enabled && avail {
                 let handle = app.handle().clone();
@@ -997,6 +1007,8 @@ pub fn run() {
             cue::answer_cue,
             cue::get_cue_log,
             cue::set_keep_alive,
+            match_store::get_matches,
+            match_store::set_match_player,
         ])
         .build(tauri::generate_context!())
         .expect("erro ao construir o aplicativo Tauri")
