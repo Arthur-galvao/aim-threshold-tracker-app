@@ -23,6 +23,9 @@ use crate::AppState;
 pub const PROMPT_TIMEOUT_MS: i64 = 45_000;
 pub const RECORD_CHIME_MIN_GAP_MS: i64 = 60_000;
 pub const VALORANT_CLOSE_WAIT_MS: u64 = 8_000;
+/// Active time in a row on one scene before the "change scene" chime. Same
+/// number as `FOCUS_ROTATE_MS` in src/lib/loop/focus.ts.
+pub const SCENE_ROTATE_MS: i64 = 90_000;
 /// Prompt window size, in logical pixels.
 const PROMPT_SIZE: (f64, f64) = (420.0, 200.0);
 const RIOT_CLOSED_SETTLE: Duration = Duration::from_secs(1);
@@ -86,6 +89,7 @@ pub enum ChimeKind {
     DayCounted,
     TargetReached,
     Record,
+    ChangeScene,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +143,7 @@ pub struct CueState {
     prev_active_ms: i64,
     prev_flags: Option<(bool, bool, bool)>,
     train_click_pending: bool,
+    prev_scene_streak: Option<i64>,
 }
 
 impl Default for CueState {
@@ -157,6 +162,7 @@ impl Default for CueState {
             prev_active_ms: 0,
             prev_flags: None,
             train_click_pending: false,
+            prev_scene_streak: None,
         }
     }
 }
@@ -174,6 +180,13 @@ impl CueState {
     pub fn mark_train_clicked(&mut self) {
         self.train_click_pending = true;
         self.prompt = None;
+    }
+
+    /// True once per streak, when the rounds in a row on one scene pass 90 s.
+    /// What was already stored at startup is the baseline and never chimes.
+    pub fn scene_change_due(&mut self, streak_ms: i64, aimpro_running: bool) -> bool {
+        let prev = self.prev_scene_streak.replace(streak_ms);
+        aimpro_running && prev.is_some_and(|p| p < SCENE_ROTATE_MS) && streak_ms >= SCENE_ROTATE_MS
     }
 
     pub fn step(&mut self, inputs: &CueInputs) -> Vec<CueAction> {
@@ -1187,11 +1200,13 @@ fn wav_bytes(notes: &[(f64, f64)]) -> Vec<u8> {
 pub fn play_chime(kind: ChimeKind) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     // Static buffers: PlaySoundW(async) reads them after this returns.
-    static WAVS: [std::sync::OnceLock<Vec<u8>>; 3] = [const { std::sync::OnceLock::new() }; 3];
+    static WAVS: [std::sync::OnceLock<Vec<u8>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     let (slot, notes): (usize, &[(f64, f64)]) = match kind {
         ChimeKind::DayCounted => (0, &[(660.0, 0.18)]),
         ChimeKind::TargetReached => (1, &[(880.0, 0.12), (1174.66, 0.22)]),
         ChimeKind::Record => (2, &[(987.77, 0.09), (1318.51, 0.09), (1567.98, 0.18)]),
+        // Falling pair: the only one that goes down, so it is told apart by ear.
+        ChimeKind::ChangeScene => (3, &[(783.99, 0.12), (587.33, 0.2)]),
     };
     let bytes = WAVS[slot].get_or_init(|| wav_bytes(notes));
     unsafe {
@@ -1350,6 +1365,17 @@ fn run_cue_tick(app: &AppHandle) {
             }
         }
     }
+    // Same scene for 90 s in a row: one short sound, unless this very round
+    // already chimed for something better.
+    {
+        let state: State<AppState> = app.state();
+        let streak = loop_state::scene_streak_today(&state);
+        let due = state.cue_state.lock().unwrap().scene_change_due(streak, snapshot.aimpro_running);
+        let chimed = actions.iter().any(|a| matches!(a, CueAction::Chime(_)));
+        if due && !chimed {
+            maybe_play_chime(app, ChimeKind::ChangeScene, &snapshot);
+        }
+    }
     refresh_status_with(app, snapshot);
 }
 
@@ -1387,6 +1413,19 @@ mod tests {
             asked_after: None,
             asked_play: None,
         }
+    }
+
+    #[test]
+    fn change_scene_chimes_once_per_streak_and_never_for_old_rounds() {
+        let mut c = CueState::default();
+        assert!(!c.scene_change_due(300_000, true), "stored before startup is the baseline");
+        assert!(!c.scene_change_due(300_000, true));
+        assert!(!c.scene_change_due(20_000, true), "new scene");
+        assert!(!c.scene_change_due(89_999, true));
+        assert!(c.scene_change_due(95_000, true));
+        assert!(!c.scene_change_due(140_000, true), "once per streak");
+        assert!(!c.scene_change_due(10_000, true));
+        assert!(!c.scene_change_due(120_000, false), "AimPro is closed");
     }
 
     #[test]

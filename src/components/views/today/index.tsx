@@ -1,7 +1,8 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckCircle,
+  Copy,
   Diamond,
   Play,
   Sparkle,
@@ -11,7 +12,13 @@ import {
 import { Switch, Tooltip, TooltipProvider } from "@/components/ui";
 import { useApp } from "@/hooks/useAppData";
 import { useLoop } from "@/hooks/useLoop";
-import type { LoopDay, LoopRound, ShotVerdict } from "@/lib/loop";
+import {
+  computeFirstShotFocus,
+  type FirstShotFocus,
+  type LoopDay,
+  type LoopRound,
+  type ShotVerdict,
+} from "@/lib/loop";
 import { useI18n, type Key, type Lang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { LoopBossCard } from "./LoopBossCard";
@@ -162,6 +169,72 @@ function RoundBarStrip({
   );
 }
 
+/** Scene name that copies on click: AimPro cannot be told to open a scene. */
+function SceneName({ name }: { name: string }) {
+  const { t } = useI18n();
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const id = window.setTimeout(() => setCopied(false), 1800);
+    return () => window.clearTimeout(id);
+  }, [copied]);
+  const label = t(copied ? "loop.focus.copied" : "loop.focus.copy");
+  return (
+    <button
+      type="button"
+      title={label}
+      aria-label={`${name}. ${label}`}
+      onClick={() => {
+        navigator.clipboard.writeText(name).then(() => setCopied(true), () => setCopied(false));
+      }}
+      className="press inline-flex items-center gap-2 min-w-0 max-w-full px-3.5 py-1.5 rounded-full bg-score-soft border border-score/60 text-[15px] font-semibold text-text-main hover:border-score focus-visible:outline-2 focus-visible:outline-score"
+    >
+      <span className="truncate tracking-normal">{name}</span>
+      {copied ? (
+        <Check weight="bold" className="size-4 shrink-0 text-emerald" />
+      ) : (
+        <Copy className="size-4 shrink-0 text-text-secondary" />
+      )}
+    </button>
+  );
+}
+
+/** First shot today against the usual on the same scenes, plus when to change scene. */
+function FirstShotLine({ focus }: { focus: FirstShotFocus }) {
+  const { t } = useI18n();
+  const pct = (v: number) => `${Math.round(v * 100)}%`;
+  const hasRate = focus.rate !== null && focus.verdict !== "collecting";
+  if (!hasRate && !focus.rotate) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+      {hasRate && (
+        <div className="flex items-baseline gap-2.5 font-mono tabular">
+          <span className="font-sans text-[16px] sm:text-lg font-semibold text-text-secondary">
+            {t("loop.focus.label")}
+          </span>
+          <span
+            className={cn(
+              "text-3xl sm:text-4xl short:!text-2xl font-bold",
+              focus.verdict === "up" ? "text-emerald" : "text-text-main",
+            )}
+          >
+            {pct(focus.rate!)}
+          </span>
+          <span className="font-sans text-[15px] text-text-secondary">
+            {t(`loop.focus.${focus.verdict}` as Key, { usual: pct(focus.usual ?? 0) })}
+          </span>
+        </div>
+      )}
+      {focus.rotate && focus.next && (
+        <div className="flex items-center gap-2.5 min-w-0 max-w-full">
+          <span className="shrink-0 text-[15px] font-semibold text-text-main">{t("loop.focus.rotate")}</span>
+          <SceneName name={focus.next.scenarioName} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function TodayView({ animationsActive = true, className }: TodayViewProps) {
   const { t, lang } = useI18n();
   const { clearAllData } = useApp();
@@ -196,6 +269,8 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
   );
 
   const best = useMemo(() => bestScores(rounds), [rounds]);
+
+  const focus = useMemo(() => computeFirstShotFocus(rounds, today.rounds), [rounds, today.rounds]);
 
   const lastRecord = today.records.length > 0 ? today.records[today.records.length - 1]! : null;
 
@@ -302,9 +377,17 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
             <div className="md:col-span-7 flex flex-col justify-center min-w-0">
               {mode === "idle" && (
                 <div className="space-y-6 my-auto">
-                  <h1 className="text-2xl sm:text-3xl lg:text-[34px] font-semibold tracking-tight text-text-main leading-[1.16] max-w-[24ch]">
-                    {idleSentence}
-                  </h1>
+                  <div className="space-y-2.5">
+                    <h1 className="text-2xl sm:text-3xl lg:text-[34px] font-semibold tracking-tight text-text-main leading-[1.16] max-w-[24ch]">
+                      {idleSentence}
+                    </h1>
+                    {focus.next && (
+                      <div className="flex flex-col items-start gap-2 max-w-full">
+                        <p className="text-[15px] text-text-secondary">{t("loop.focus.start")}</p>
+                        <SceneName name={focus.next.scenarioName} />
+                      </div>
+                    )}
+                  </div>
 
                   <div className="flex flex-col items-start gap-3">
                     <div className="relative inline-flex w-full sm:w-auto">
@@ -444,6 +527,8 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
                     </div>
                   </div>
 
+                  <FirstShotLine focus={focus} />
+
                   {/* Growing Round Strip: 1 bar per round (height = score / own best there) */}
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-xs font-mono font-semibold text-text-secondary tabular">
@@ -541,6 +626,8 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
                       </div>
                     </div>
                   </div>
+
+                  <FirstShotLine focus={{ ...focus, rotate: false }} />
 
                   {/* One Coach Sentence from ShotVerdict */}
                   <div className="rounded-control liquid-well px-4 py-3.5 short:!py-2 border border-glass-edge">

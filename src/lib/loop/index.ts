@@ -19,6 +19,8 @@ export {
   weekVariant,
 } from "./core.ts";
 export { computeLoop } from "./engine.ts";
+export { computeFirstShotFocus } from "./focus.ts";
+export type { FirstShotFocus, FocusScene } from "./focus.ts";
 export {
   BOOTSTRAP_RESAMPLES,
   BOOTSTRAP_SEED,

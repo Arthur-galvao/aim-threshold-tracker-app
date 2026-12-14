@@ -245,6 +245,7 @@ pub struct LoopFacts {
     revision: Option<u64>,
     active_by_day: BTreeMap<String, i64>,
     pub record_ids: HashSet<String>,
+    scene_streak: Option<(String, i64)>,
 }
 
 pub fn with_facts<R>(state: &AppState, f: impl FnOnce(&LoopFacts) -> R) -> R {
@@ -255,6 +256,7 @@ pub fn with_facts<R>(state: &AppState, f: impl FnOnce(&LoopFacts) -> R) -> R {
             revision: Some(revision),
             active_by_day: active_ms_by_day_for_data(data),
             record_ids: record_session_ids(data),
+            scene_streak: scene_streak(data),
         });
     }
     f(&facts)
@@ -265,6 +267,39 @@ pub fn active_today(state: &AppState) -> (String, i64) {
     let key = game_day_key(chrono::Local::now().naive_local());
     let ms = with_facts(state, |f| f.active_by_day.get(&key).copied().unwrap_or(0));
     (key, ms)
+}
+
+/// Active time in a row on the scene played last, today only.
+pub fn scene_streak_today(state: &AppState) -> i64 {
+    let key = game_day_key(chrono::Local::now().naive_local());
+    with_facts(state, |f| match &f.scene_streak {
+        Some((day, ms)) if *day == key => *ms,
+        _ => 0,
+    })
+}
+
+/// `(game day, active ms)` of the rounds in a row on the last scene, within
+/// the game day of the last round. Same rule as `src/lib/loop/focus.ts`:
+/// scenes without first-shot data still count as a change of scene.
+pub fn scene_streak(data: &AppData) -> Option<(String, i64)> {
+    let mut rows: Vec<(NaiveDateTime, (String, String), i64)> = Vec::new();
+    for task in &data.tasks {
+        for session in &task.sessions {
+            if let Some((end, duration, _)) = session_round(task, session) {
+                rows.push((end, session_identity(task, session), duration.unwrap_or(UNKNOWN_DURATION_MS).max(0)));
+            }
+        }
+    }
+    rows.sort_by_key(|r| r.0);
+    let (last_end, scene, _) = rows.last()?.clone();
+    let day = game_day_key_for_end(last_end);
+    let ms = rows
+        .iter()
+        .rev()
+        .take_while(|(end, s, _)| *s == scene && game_day_key_for_end(*end) == day)
+        .map(|(_, _, ms)| ms)
+        .sum();
+    Some((day, ms))
 }
 
 /// A day counts at >= 60 s of active time.
@@ -376,6 +411,41 @@ mod tests {
             .map(|x| x.as_str().unwrap().to_string())
             .collect();
         assert_eq!(counted, expected_counted);
+    }
+
+    #[test]
+    fn scene_streak_counts_only_the_last_scene_in_a_row_today() {
+        let session = |id: &str, datetime: &str, seconds: f64| Session {
+            id: id.into(),
+            datetime: Some(datetime.into()),
+            fight_time: Some(seconds),
+            game: Some("aimpro".into()),
+            ..Default::default()
+        };
+        let task = |key: &str, sessions: Vec<Session>| Task {
+            id: key.into(),
+            name: key.into(),
+            category: String::new(),
+            subcategory: String::new(),
+            intent_cue: None,
+            source: None,
+            scenario_key: Some(key.into()),
+            sessions,
+        };
+        let mut data = AppData { active_task_id: None, tasks: vec![], ..Default::default() };
+        assert_eq!(scene_streak(&data), None);
+        data.tasks = vec![
+            task("a", vec![
+                session("a0", "2026-12-12T23:00:00", 500.0),
+                session("a1", "2026-12-13T20:00:00", 70.0),
+                session("a2", "2026-12-13T20:05:00", 40.0),
+                session("a3", "2026-12-13T20:06:00", 50.5),
+            ]),
+            task("b", vec![session("b1", "2026-12-13T20:02:00", 30.0)]),
+        ];
+        assert_eq!(scene_streak(&data), Some(("2026-12-13".into(), 90_500)), "b in between restarts the count");
+        data.tasks.truncate(1);
+        assert_eq!(scene_streak(&data), Some(("2026-12-13".into(), 160_500)), "the day before never counts");
     }
 
     #[test]
