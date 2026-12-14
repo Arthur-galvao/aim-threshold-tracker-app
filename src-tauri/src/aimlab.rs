@@ -1464,7 +1464,11 @@ mod tests {
         assert_eq!(run.score, 1181.0);
         assert_eq!(run.sens, 33.3);
         assert_eq!(run.datetime, "2026-06-13T21:06:40Z");
-        assert_eq!(run.source_file, "AimLab_rA_Twoshot_Narrow_1181_2026-06-13_21:06:40");
+        // Keyed by play id (here the file stem); the old key stays as an alias.
+        assert_eq!(run.source_file, "AimLab_play_test_aimlab_replay");
+        assert!(run
+            .source_file_aliases
+            .contains(&"AimLab_rA_Twoshot_Narrow_1181_2026-06-13_21:06:40".to_string()));
 
         let _ = fs::remove_file(tmp);
     }
