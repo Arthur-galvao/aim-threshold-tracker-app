@@ -12,7 +12,6 @@ export interface LoopPersistedSettings {
   /** Trained days wanted in the last 7, 2..6. */
   weeklyGoal: number;
   aimproPath: string | null;
-  askedDayKey: string | null;
 }
 
 export type CueTrainSource = "entry" | "riot" | "after";
@@ -93,7 +92,6 @@ export function defaultLoopPersistedSettings(): LoopPersistedSettings {
     soundEnabled: true,
     weeklyGoal: 4,
     aimproPath: null,
-    askedDayKey: null,
   };
 }
 
@@ -134,7 +132,6 @@ export function normalizeLoopSettings(raw: unknown): LoopPersistedSettings {
     soundEnabled: typeof r.soundEnabled === "boolean" ? r.soundEnabled : d.soundEnabled,
     weeklyGoal: clampInt(r.weeklyGoal, d.weeklyGoal, 2, 6),
     aimproPath: typeof r.aimproPath === "string" && r.aimproPath.trim() ? r.aimproPath : null,
-    askedDayKey: typeof r.askedDayKey === "string" && r.askedDayKey.trim() ? r.askedDayKey : null,
   };
 }
 
