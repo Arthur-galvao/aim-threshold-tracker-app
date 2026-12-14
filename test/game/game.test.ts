@@ -204,15 +204,21 @@ describe("boss", () => {
 });
 
 describe("run filtering and settings", () => {
-  it("incomplete and test-mode runs never count", () => {
-    const runs = [
-      makeRun({ endedAt: at("2026-01-05T10:00:00Z"), completed: false }),
-      makeRun({ endedAt: at("2026-01-05T11:00:00Z"), mode: "test" }),
-      makeRun({ endedAt: at("2026-01-05T11:30:00Z"), durationMs: 30_000 }),
-    ];
+  it("incomplete and too short runs never count, in either mode", () => {
+    const runs = (["train", "test"] as const).flatMap((mode) => [
+      makeRun({ endedAt: at("2026-01-05T10:00:00Z"), mode, completed: false }),
+      makeRun({ endedAt: at("2026-01-05T11:30:00Z"), mode, durationMs: 30_000 }),
+    ]);
     const s = computeGame(runs, settings(), at("2026-01-05T12:00:00Z"), TZ);
     assert.equal(s.today.trained, false);
     assert.equal(s.xp.total, 0);
+  });
+
+  it("a finished test-mode run counts the day, like a train one", () => {
+    const run = makeRun({ endedAt: at("2026-01-05T11:00:00Z"), mode: "test" });
+    const s = computeGame([run], settings(), at("2026-01-05T12:00:00Z"), TZ);
+    assert.equal(s.today.trained, true);
+    assert.equal(s.today.countingRuns, 1);
   });
 
   it("runs with unknown duration count", () => {
