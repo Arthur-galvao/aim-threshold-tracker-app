@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { LoopRound } from "@/lib/loop";
+import type { LoopRound, MatchView } from "@/lib/loop";
 import type { Task } from "@/lib/types";
 import { dayKeyOf } from "@/lib/game/day";
 
@@ -60,6 +60,7 @@ export interface LoopFixture {
   settings?: Partial<LoopPersistedSettings>;
   status?: Partial<LoopStatus>;
   cueLog?: CueLogEntry[];
+  matches?: MatchView[];
   nowMs?: number;
   /** Optional overrides for first-run / demo notice screenshot states. */
   isDemo?: boolean;

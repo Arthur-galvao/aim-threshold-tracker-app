@@ -16,6 +16,7 @@ import type { LoopTrophy } from "@/lib/loop/types";
 import { useI18n, type Key, type Lang } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { LoopBossArt } from "@/components/views/today/LoopBossArt";
+import { MatchesSection } from "./MatchesSection";
 
 export interface EvolutionViewProps {
   className?: string;
@@ -252,7 +253,9 @@ export function EvolutionView({ className }: EvolutionViewProps) {
           </div>
         )}
 
-        {/* TOP ROW: Trained Days Calendar + Trophy Shelf */}
+        <MatchesSection />
+
+        {/* Trained Days Calendar + Trophy Shelf */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Trained Days Calendar */}
           <section

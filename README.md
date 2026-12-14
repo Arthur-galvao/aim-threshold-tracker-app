@@ -20,6 +20,17 @@ Available for Windows. Does not require administrator privileges to install.
 - **Synchronized Theme Palettes:** Four dynamic themes (`Cyber Lab`, `Tactical Emerald`, `Amethyst Purple`, and `Obsidian Amber`) that recolor both the glass refraction accents and the cosmic nebula.
 - **Tactile Micro-Interactions:** Spring-physics navigation gliders, exponential number tickers, interactive score ratchet simulator, and fluid accordion session history.
 
+### Daily Training Loop
+- **A few minutes before you play:** reads AimPro rounds live, fills a short daily target, and opens VALORANT when you are warm. Optional prompt when the Riot Client opens; silent while the game runs.
+- **First bullet first:** compares today's first-bullet hits with your usual on the same scenes and only says better or worse when the gap is larger than luck. After 90 seconds on one scene it suggests another.
+
+### Match Reader (VALORANT replays)
+- **Your weak point, measured in real matches:** download a match replay inside VALORANT and, with the game closed, the app compares you with the other nine players on three skills: first bullet, standing still when shooting, and bullets 2 to 4. It names a weak point only when the gap is larger than luck.
+- **Any agent, any map, several accounts:** you say which player you are once per account.
+- **Offline and read-only:** it reads the `.vrf` files you saved, never the game, and nothing leaves your computer. Other players' ids stay in the local file and are never shown.
+- **Limits:** standard five-a-side modes only. A game update can break replay reading until the parser is updated.
+- Replay parsing by [vrfkit](https://github.com/yakisoba0728/vrfkit) (Apache-2.0). Not endorsed by or affiliated with Riot Games.
+
 ### Threshold & Metric Tracking
 - **Real-Time Watcher:** Automatically detects the KovaaK's stats directory (via Steam) and processes new matches in real time directly from CSV files.
 - **Dynamic Threshold Ratchet:** Systematic non-regressing progression of scoring targets (`max(previousThreshold, candidate)`) based on individual historical performance, tracking Hit Rate and Streak.

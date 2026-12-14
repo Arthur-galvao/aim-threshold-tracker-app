@@ -12,6 +12,7 @@ import {
 import { Switch, Tooltip, TooltipProvider } from "@/components/ui";
 import { useApp } from "@/hooks/useAppData";
 import { useLoop } from "@/hooks/useLoop";
+import { useMatches } from "@/hooks/useMatches";
 import {
   computeFirstShotFocus,
   type FirstShotFocus,
@@ -270,6 +271,8 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
 
   const best = useMemo(() => bestScores(rounds), [rounds]);
 
+  const { focus: matchFocus } = useMatches();
+  const weak = matchFocus.rows.find((r) => r.skill === matchFocus.weakest);
   const focus = useMemo(() => computeFirstShotFocus(rounds, today.rounds), [rounds, today.rounds]);
 
   const lastRecord = today.records.length > 0 ? today.records[today.records.length - 1]! : null;
@@ -383,7 +386,14 @@ export function TodayView({ animationsActive = true, className }: TodayViewProps
                     </h1>
                     {focus.next && (
                       <div className="flex flex-col items-start gap-2 max-w-full">
-                        <p className="text-[15px] text-text-secondary">{t("loop.focus.start")}</p>
+                        <p className="text-[15px] text-text-secondary max-w-[54ch]">
+                          {weak
+                            ? `${t(`loop.match.${weak.skill}` as Key, {
+                                me: `${Math.round(weak.me! * 100)}%`,
+                                lobby: `${Math.round(weak.lobby! * 100)}%`,
+                              })} ${t("loop.match.start")}`
+                            : t("loop.focus.start")}
+                        </p>
                         <SceneName name={focus.next.scenarioName} />
                       </div>
                     )}

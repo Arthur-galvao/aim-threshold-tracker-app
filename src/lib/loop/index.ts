@@ -21,6 +21,8 @@ export {
 export { computeLoop } from "./engine.ts";
 export { computeFirstShotFocus } from "./focus.ts";
 export type { FirstShotFocus, FocusScene } from "./focus.ts";
+export { computeMatchFocus } from "./match.ts";
+export type { MatchFocus, MatchPlayerView, MatchSkill, MatchView } from "./match.ts";
 export {
   BOOTSTRAP_RESAMPLES,
   BOOTSTRAP_SEED,
