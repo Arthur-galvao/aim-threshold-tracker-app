@@ -133,6 +133,12 @@ pub struct RawAccelBackup {
     pub last_written_output_dpi: Option<f64>,
     pub last_written_scale: Option<f64>,
     pub saved_at: String,
+    /// Intended value persisted BEFORE writing settings.json; promoted to
+    /// last_written_* and cleared after the write. Old files lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_output_dpi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_scale: Option<f64>,
 }
 
 pub fn load_rawaccel_backup(app: &AppHandle) -> Option<RawAccelBackup> {

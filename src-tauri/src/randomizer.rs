@@ -379,6 +379,46 @@ pub fn restore_rawaccel_json_from_backup(json_content: &str, backup: &RawAccelBa
         .map_err(|e| err_d("json_serialize_failed", e))
 }
 
+/// What to do with the live "Output DPI" when a backup exists. Pure so every
+/// crash point between persisting `pending_*`, writing settings.json and
+/// promoting pending -> last_written_* can be tested.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawAccelLiveDecision {
+    /// Live value is a value we wrote (or no live value): leave backup as is.
+    Keep,
+    /// Live value == pending: crash after settings write, before promotion.
+    /// Promote pending to last_written, clear it; never adopt as new base.
+    PromotePending,
+    /// Live value is a known old value (last_written or original output_dpi)
+    /// while a pending exists: crash before settings write (or a restore).
+    /// Discard the stale pending; never adopt.
+    ClearPending,
+    /// Live value differs from pending, last_written and original: genuine
+    /// external edit, adopt it (and the live scales) as the new base.
+    AdoptLiveAsBase,
+}
+
+pub fn decide_rawaccel_live(
+    backup: &RawAccelBackup,
+    live_out_dpi: Option<f64>,
+    _live_scale_whole: Option<f64>,
+) -> RawAccelLiveDecision {
+    let Some(live) = live_out_dpi else {
+        return RawAccelLiveDecision::Keep;
+    };
+    if backup.pending_output_dpi == Some(live) {
+        return RawAccelLiveDecision::PromotePending;
+    }
+    if backup.last_written_output_dpi == Some(live) || backup.output_dpi == Some(live) {
+        return if backup.pending_output_dpi.is_some() || backup.pending_scale.is_some() {
+            RawAccelLiveDecision::ClearPending
+        } else {
+            RawAccelLiveDecision::Keep
+        };
+    }
+    RawAccelLiveDecision::AdoptLiveAsBase
+}
+
 pub fn ensure_rawaccel_backup(app: &AppHandle, rawaccel_dir: &Path) -> Result<RawAccelBackup, String> {
     let settings_path = rawaccel_dir.join("settings.json");
     if !settings_path.exists() {
@@ -404,20 +444,39 @@ pub fn ensure_rawaccel_backup(app: &AppHandle, rawaccel_dir: &Path) -> Result<Ra
                 last_written_output_dpi: live_out_dpi,
                 last_written_scale: live_scale_whole,
                 saved_at: now_iso,
+                pending_output_dpi: None,
+                pending_scale: None,
             };
             storage::save_rawaccel_backup(app, &backup)?;
             Ok(backup)
         }
         Some(mut existing) => {
-            let edited_externally = live_out_dpi.is_some()
-                && live_out_dpi != existing.last_written_output_dpi
-                && live_out_dpi != existing.output_dpi;
-            if edited_externally {
-                existing.output_dpi = live_out_dpi;
-                existing.scale_whole = live_scale_whole;
-                existing.scale_vert = live_scale_vert;
-                existing.saved_at = now_iso;
-                storage::save_rawaccel_backup(app, &existing)?;
+            match decide_rawaccel_live(&existing, live_out_dpi, live_scale_whole) {
+                RawAccelLiveDecision::PromotePending => {
+                    existing.last_written_output_dpi = existing.pending_output_dpi;
+                    existing.last_written_scale = existing.pending_scale;
+                    existing.pending_output_dpi = None;
+                    existing.pending_scale = None;
+                    storage::save_rawaccel_backup(app, &existing)?;
+                }
+                RawAccelLiveDecision::ClearPending => {
+                    existing.pending_output_dpi = None;
+                    existing.pending_scale = None;
+                    storage::save_rawaccel_backup(app, &existing)?;
+                }
+                RawAccelLiveDecision::AdoptLiveAsBase => {
+                    existing.output_dpi = live_out_dpi;
+                    existing.scale_whole = live_scale_whole;
+                    existing.scale_vert = live_scale_vert;
+                    // The old written value is history: seeing it again later is a user edit.
+                    existing.last_written_output_dpi = live_out_dpi;
+                    existing.last_written_scale = live_scale_whole;
+                    existing.pending_output_dpi = None;
+                    existing.pending_scale = None;
+                    existing.saved_at = now_iso;
+                    storage::save_rawaccel_backup(app, &existing)?;
+                }
+                RawAccelLiveDecision::Keep => {}
             }
             Ok(existing)
         }
@@ -466,12 +525,23 @@ pub fn update_and_apply_scale(app: &AppHandle, rawaccel_dir: &Path, mult: f64, m
         .map_err(|e| err_d("read_failed", e))?;
 
     let updated_content = apply_scale_to_rawaccel_json(&content, &backup, mouse_dpi, mult)?;
-    storage::atomic_write(&settings_path, updated_content.as_bytes())?;
 
     // Must match what apply_scale_to_rawaccel_json wrote: backup base * mult.
-    backup.last_written_output_dpi = effective_base_output_dpi(&backup, mouse_dpi)
+    // Persist it as pending BEFORE writing settings.json, so a crash between
+    // the two writes is recognised on the next ensure (PromotePending/ClearPending)
+    // instead of being adopted as an external edit of the base.
+    let intended = effective_base_output_dpi(&backup, mouse_dpi)
         .map(|base| (base * mult * 100.0).round() / 100.0);
+    backup.pending_output_dpi = intended;
+    backup.pending_scale = Some(mult);
+    storage::save_rawaccel_backup(app, &backup)?;
+
+    storage::atomic_write(&settings_path, updated_content.as_bytes())?;
+
+    backup.last_written_output_dpi = intended;
     backup.last_written_scale = Some(mult);
+    backup.pending_output_dpi = None;
+    backup.pending_scale = None;
     storage::save_rawaccel_backup(app, &backup)?;
     run_writer(rawaccel_dir)
 }
@@ -832,6 +902,8 @@ mod tests {
             last_written_output_dpi: None,
             last_written_scale: None,
             saved_at: String::new(),
+            pending_output_dpi: None,
+            pending_scale: None,
         };
         let transformed = apply_scale_to_rawaccel_json(raw_json, &backup, 1600.0, 1.25).expect("apply scale ok");
         let v: serde_json::Value = serde_json::from_str(&transformed).unwrap();
@@ -857,6 +929,8 @@ mod tests {
             last_written_output_dpi: None,
             last_written_scale: None,
             saved_at: String::new(),
+            pending_output_dpi: None,
+            pending_scale: None,
         };
         let out_at = |mult: f64| -> f64 {
             let transformed =
@@ -881,6 +955,8 @@ mod tests {
                 last_written_output_dpi: None,
                 last_written_scale: None,
                 saved_at: String::new(),
+                pending_output_dpi: None,
+                pending_scale: None,
             };
             assert_eq!(effective_base_output_dpi(&backup, 800.0), Some(800.0), "backup={bad:?}");
             let transformed =
@@ -896,6 +972,8 @@ mod tests {
             last_written_output_dpi: None,
             last_written_scale: None,
             saved_at: String::new(),
+            pending_output_dpi: None,
+            pending_scale: None,
         };
         assert!(apply_scale_to_rawaccel_json(raw_json, &backup, 0.0, 1.0).is_err());
     }
@@ -909,6 +987,8 @@ mod tests {
             last_written_output_dpi: Some(800.0),
             last_written_scale: Some(1.5),
             saved_at: "2026-10-12T00:00:00Z".to_string(),
+            pending_output_dpi: None,
+            pending_scale: None,
         };
 
         let current_json = r#"{
@@ -969,6 +1049,69 @@ mod tests {
         let (cm, mult) = generate_next_sens(&settings, Some(30.0), &mut st, &mut rng);
         let expected_mult = (50.0 / cm * 10000.0).round() / 10000.0;
         assert_eq!(mult, expected_mult, "mult must always be base / target cm regardless of center override");
+    }
+
+    fn backup_with_pending() -> RawAccelBackup {
+        RawAccelBackup {
+            output_dpi: Some(1600.0),
+            scale_whole: Some(1.0),
+            scale_vert: Some(1.0),
+            last_written_output_dpi: Some(1600.0),
+            last_written_scale: Some(1.0),
+            saved_at: String::new(),
+            pending_output_dpi: Some(2000.0),
+            pending_scale: Some(1.25),
+        }
+    }
+
+    #[test]
+    fn decide_live_promotes_pending_when_crash_after_settings_write() {
+        // settings.json already has the multiplied value; backup still has it
+        // only as pending. Must promote, never adopt 2000 as the new base.
+        let b = backup_with_pending();
+        assert_eq!(decide_rawaccel_live(&b, Some(2000.0), Some(1.0)), RawAccelLiveDecision::PromotePending);
+        assert_eq!(b.output_dpi, Some(1600.0));
+    }
+
+    #[test]
+    fn decide_live_clears_pending_when_crash_before_settings_write() {
+        // settings.json still has the old last_written value; pending never
+        // landed. Must discard pending, not adopt (1600 already known).
+        let b = backup_with_pending();
+        assert_eq!(decide_rawaccel_live(&b, Some(1600.0), Some(1.0)), RawAccelLiveDecision::ClearPending);
+    }
+
+    #[test]
+    fn decide_live_adopts_genuine_external_edit_and_keeps_known_values() {
+        let mut b = backup_with_pending();
+        assert_eq!(decide_rawaccel_live(&b, Some(1234.0), Some(1.1)), RawAccelLiveDecision::AdoptLiveAsBase);
+        b.pending_output_dpi = None;
+        b.pending_scale = None;
+        assert_eq!(decide_rawaccel_live(&b, Some(1600.0), Some(1.0)), RawAccelLiveDecision::Keep);
+        assert_eq!(decide_rawaccel_live(&b, None, None), RawAccelLiveDecision::Keep);
+    }
+
+    #[test]
+    fn pending_backup_file_without_new_fields_still_loads() {
+        let old = r#"{"outputDpi":1600.0,"scaleWhole":1.0,"scaleVert":1.0,"lastWrittenOutputDpi":1600.0,"lastWrittenScale":1.0,"savedAt":"2026-01-01"}"#;
+        let parsed: RawAccelBackup = serde_json::from_str(old).expect("old backup must load");
+        assert_eq!(parsed.pending_output_dpi, None);
+        assert_eq!(parsed.pending_scale, None);
+        assert_eq!(decide_rawaccel_live(&parsed, Some(2000.0), Some(1.0)), RawAccelLiveDecision::AdoptLiveAsBase,
+            "without pending, an unknown live value is a genuine external edit (legacy behaviour)");
+    }
+
+    #[test]
+    fn restore_json_ignores_pending_and_uses_original_base() {
+        let mut b = backup_with_pending();
+        b.last_written_output_dpi = Some(2000.0);
+        let live = r#"{"profiles":[{"Output DPI":2000.0,"Whole or horizontal accel parameters":{"scale":9.0},"Vertical accel parameters":{"scale":9.0}}]}"#;
+        let restored = restore_rawaccel_json_from_backup(live, &b).expect("restore ok");
+        let v: serde_json::Value = serde_json::from_str(&restored).unwrap();
+        assert_eq!(v["profiles"][0]["Output DPI"].as_f64(), Some(1600.0));
+        assert_eq!(v["profiles"][0]["Whole or horizontal accel parameters"]["scale"].as_f64(), Some(1.0));
+        // After restore, live == original base with a stale pending: clear it.
+        assert_eq!(decide_rawaccel_live(&b, Some(1600.0), Some(1.0)), RawAccelLiveDecision::ClearPending);
     }
 
     #[test]
