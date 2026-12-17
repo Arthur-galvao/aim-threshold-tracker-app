@@ -58,6 +58,7 @@ describe("v2.0 Glass HUD: Target Simulation and Component Integrity", () => {
     const historySrc = fs.readFileSync(path.resolve("src/components/views/dashboard/SessionHistory.tsx"), "utf-8");
     const randSrc = fs.readFileSync(path.resolve("src/components/views/randomizer/index.tsx"), "utf-8");
     const labSrc = fs.readFileSync(path.resolve("src/components/views/lab/index.tsx"), "utf-8");
+    const kovaaksSrc = fs.readFileSync(path.resolve("src/components/views/kovaaks/index.tsx"), "utf-8");
     const appSrc = fs.readFileSync(path.resolve("src/App.tsx"), "utf-8");
 
     // Shell hierarchy
@@ -67,9 +68,9 @@ describe("v2.0 Glass HUD: Target Simulation and Component Integrity", () => {
 
     // TopBar and Dock elements
     assert.ok(topBarSrc.includes("TopBar"));
-    assert.ok(dockSrc.includes("dashboard"));
-    assert.ok(dockSrc.includes("randomizer"));
-    assert.ok(dockSrc.includes("playlist"));
+    for (const tab of ["today", "evolution", "kovaaks"]) {
+      assert.ok(dockSrc.includes(`onTabChange("${tab}")`), tab);
+    }
     assert.ok(backdropSrc.includes("Backdrop") && backdropSrc.includes("radial-gradient"));
 
     // Dashboard views & widgets
@@ -88,11 +89,17 @@ describe("v2.0 Glass HUD: Target Simulation and Component Integrity", () => {
     // CategoryCards moved to the Lab view (src/components/views/lab/index.tsx)
     assert.ok(labSrc.includes("<CategoryCards"));
 
-    // App.tsx integrates AppShell, DashboardView, RandomizerView, PlaylistView
+    // App.tsx integrates AppShell and the three tabs
     assert.ok(appSrc.includes("<AppShell"));
-    assert.ok(appSrc.includes("<DashboardView"));
-    assert.ok(appSrc.includes("<RandomizerView"));
-    assert.ok(appSrc.includes("<PlaylistView"));
+    assert.ok(appSrc.includes("<TodayView"));
+    assert.ok(appSrc.includes("<EvolutionView"));
+    assert.ok(appSrc.includes("<KovaaksView"));
+
+    // The KovaaK's tab keeps every screen that used to have its own tab
+    assert.ok(kovaaksSrc.includes("<DashboardView"));
+    assert.ok(kovaaksSrc.includes("<RandomizerView"));
+    assert.ok(kovaaksSrc.includes("<PlaylistView"));
+    assert.ok(kovaaksSrc.includes("<LabView"));
   });
 
   it("verifies history groups by training session (gap <= 45 min), not by calendar day", () => {

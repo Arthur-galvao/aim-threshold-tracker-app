@@ -133,6 +133,12 @@ pub struct RawAccelBackup {
     pub last_written_output_dpi: Option<f64>,
     pub last_written_scale: Option<f64>,
     pub saved_at: String,
+    /// Intended value persisted BEFORE writing settings.json; promoted to
+    /// last_written_* and cleared after the write. Old files lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_output_dpi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_scale: Option<f64>,
 }
 
 pub fn load_rawaccel_backup(app: &AppHandle) -> Option<RawAccelBackup> {
@@ -145,7 +151,11 @@ pub fn save_rawaccel_backup(app: &AppHandle, backup: &RawAccelBackup) -> Result<
 }
 
 /// Escrita atômica: grava em `<nome>.tmp` ao lado do destino, sincroniza e renomeia por cima.
+/// Uma escrita por vez: o `.tmp` tem nome fixo, e duas threads gravando o mesmo arquivo
+/// publicariam o conteúdo pela metade uma da outra.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file_name = path
         .file_name()
         .ok_or_else(|| err_d("invalid_path", path.display()))?;
@@ -355,6 +365,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn concurrent_writes_never_fail_or_mix() {
+        let dir = std::env::temp_dir().join(format!("atomic-write-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("same.json");
+        std::thread::scope(|scope| {
+            for n in 0..8u8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..15 {
+                        atomic_write(path, &vec![b'a' + n; 4096 + n as usize]).unwrap();
+                    }
+                });
+            }
+        });
+        let last = fs::read(&path).unwrap();
+        assert!(last.iter().all(|b| *b == last[0]) && last.len() == 4096 + (last[0] - b'a') as usize);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn sampler_state_roundtrip_and_invalid_is_default() {
         let dir = std::env::temp_dir().join(format!("att_sampler_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir_all(&dir).unwrap();
@@ -392,7 +422,7 @@ mod tests {
                 name: "Task".into(),
                 category: "Clicking".into(),
                 subcategory: "Precision".into(),
-                intent_cue: None,
+                intent_cue: None, source: None, scenario_key: None,
                 sessions: vec![],
             }],
             playlists: vec![],
@@ -410,7 +440,7 @@ mod tests {
                     name: "Task A".into(),
                     category: "Clicking".into(),
                     subcategory: "Precision".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "sess_dupe".into(),
@@ -428,7 +458,7 @@ mod tests {
                     name: "Task B".into(),
                     category: "Clicking".into(),
                     subcategory: "Precision".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "sess_dupe".into(),

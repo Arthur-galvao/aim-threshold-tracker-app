@@ -24,6 +24,105 @@ pub struct AimlabCsvRecord {
     pub create_date: String,
 }
 
+/// Legacy Aim Lab dedupe key (`AimLab_<scenario>_<score>_<createDate>`).
+/// Runs stored under this key must still be recognised after the switch to
+/// playId-based keys, so it is kept as an alias.
+pub fn aimlab_legacy_key(scenario: &str, score: f64, create_date: &str) -> String {
+    format!("AimLab_{}_{}_{}", scenario, score, create_date).replace(' ', "_")
+}
+
+/// playId-based dedupe key: unique per play, never collides for two plays
+/// with the same scenario/score/second.
+pub fn aimlab_play_key(play_id: &str) -> String {
+    format!("AimLab_play_{}", play_id.trim())
+}
+
+/// `(primary_source_file, aliases)` for a SQLite/replay run: the playId key
+/// when a playId is present, otherwise the legacy key; the legacy key is
+/// always listed as an alias when it is not the primary.
+/// Kept as the single-variant form; production call sites use
+/// `aimlab_source_keys_with_variants` so every legacy name variant aliases.
+#[allow(dead_code)]
+pub fn aimlab_source_keys(
+    scenario: &str,
+    score: f64,
+    create_date: &str,
+    play_id: Option<&str>,
+) -> (String, Vec<String>) {
+    let legacy = aimlab_legacy_key(scenario, score, create_date);
+    match play_id.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pid) => (aimlab_play_key(pid), vec![legacy]),
+        None => (legacy, Vec::new()),
+    }
+}
+
+/// Like `aimlab_source_keys`, but the legacy alias set covers every name
+/// variant an old SQLite import may have used for the same run: the
+/// workshop-resolved name, the legacy cleaned name (empty map) and the raw
+/// task name (the three `sf_*` variants in `load_sqlite_sens_and_name_lookup`).
+/// `variant_names[0]` is the current/resolved name. Empty names are skipped
+/// and duplicates removed, preserving first-seen order.
+pub fn aimlab_source_keys_with_variants(
+    variant_names: &[&str],
+    score: f64,
+    create_date: &str,
+    play_id: Option<&str>,
+) -> (String, Vec<String>) {
+    let names: Vec<&str> = variant_names
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let first = names.first().copied().unwrap_or("");
+    let mut aliases: Vec<String> = Vec::new();
+    for name in &names {
+        let key = aimlab_legacy_key(name, score, create_date);
+        if !aliases.contains(&key) {
+            aliases.push(key);
+        }
+    }
+    match play_id.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pid) => (aimlab_play_key(pid), aliases),
+        None => {
+            let primary = aimlab_legacy_key(first, score, create_date);
+            aliases.retain(|a| *a != primary);
+            (primary, aliases)
+        }
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Content-based Aim Lab CSV dedupe key (FNV-1a over the raw row fields).
+/// Independent of row position and file name, so re-exporting the CSV after
+/// inserting/deleting rows does not shift or duplicate keys.
+pub fn aimlab_csv_content_key(
+    task_name: &str,
+    score: f64,
+    create_date: &str,
+    sens: Option<f64>,
+) -> String {
+    let sens_part = match sens {
+        Some(s) => format!("{:x}", s.to_bits()),
+        None => "none".to_string(),
+    };
+    let canonical = format!(
+        "{}\u{1f}{:x}\u{1f}{}\u{1f}{}",
+        task_name.trim(),
+        score.to_bits(),
+        create_date.trim(),
+        sens_part
+    );
+    format!("AimLabCSV_{:016x}", fnv1a_64(canonical.as_bytes()))
+}
+
 fn process_runs(app: &AppHandle, runs: Vec<KovaakRun>) -> Result<ImportStats, String> {
     let total = runs.len();
 
@@ -355,12 +454,42 @@ pub fn parse_aimlab_replay_file(
         }
     }
 
-    let raw_dt = db_datetime_str.unwrap_or_else(|| Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
+    // Never invent "now": when the JSON carries no usable timestamp, fall
+    // back to the replay file's modification time (stable across re-parses,
+    // so the dedupe key and session grouping stay consistent).
+    let db_datetime_str = match db_datetime_str {
+        Some(s) => Some(s),
+        None => fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .map(DateTime::<Utc>::from)
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string()),
+    };
+    let raw_dt = db_datetime_str?;
     let iso_dt = NaiveDateTime::parse_from_str(&raw_dt, "%Y-%m-%d %H:%M:%S")
         .map(|ndt| ndt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_else(|_| raw_dt.clone());
 
-    let source_file = format!("AimLab_{}_{}_{}", scenario, score, raw_dt).replace(' ', "_");
+    // playId: embedded in the JSON when present, else the file stem (Aim Lab
+    // names replay files by playId; see build_replay_sens_map).
+    let json_play_id = ["playId", "playID", "play_id"].iter().find_map(|key| {
+        val.get(*key)
+            .and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string())))
+            .filter(|s| !s.trim().is_empty())
+    });
+    let file_play_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty());
+    let legacy_from_raw_name = clean_aimlab_task_name(raw_task_name, &HashMap::new());
+    let legacy_from_raw_id = clean_aimlab_task_name(raw_task_id, &HashMap::new());
+    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+        &[&scenario, raw_task_name, &legacy_from_raw_name, &legacy_from_raw_id],
+        score,
+        &raw_dt,
+        json_play_id.as_deref().or(file_play_id.as_deref()),
+    );
 
     Some(KovaakRun {
         scenario,
@@ -369,6 +498,8 @@ pub fn parse_aimlab_replay_file(
         fov,
         datetime: iso_dt,
         source_file,
+        game: "aimlab".to_string(),
+        source_file_aliases,
         ..Default::default()
     })
 }
@@ -984,13 +1115,22 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
                         fov = default_fov;
                     }
 
+                    let legacy_name = clean_aimlab_task_name(&raw_task_name, &HashMap::new());
+                    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+                        &[&cleaned_task_name, &legacy_name, &raw_task_name],
+                        score,
+                        &create_date,
+                        play_id.as_deref(),
+                    );
                     Ok(KovaakRun {
                         scenario: cleaned_task_name,
                         score,
                         sens,
                         fov,
                         datetime: create_date,
-                        source_file: "AimLab_SQLite".to_string(),
+                        source_file,
+                        game: "aimlab".to_string(),
+                        source_file_aliases,
                         ..Default::default()
                     })
                 })
@@ -998,7 +1138,6 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
 
             for run in runs_iter.flatten() {
                 let mut r = run;
-                r.source_file = format!("AimLab_{}_{}_{}", r.scenario, r.score, r.datetime).replace(' ', "_");
                 if let Ok(ndt) = NaiveDateTime::parse_from_str(&r.datetime, "%Y-%m-%d %H:%M:%S") {
                     r.datetime = ndt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 }
@@ -1015,13 +1154,24 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
                     let cleaned_task_name = clean_aimlab_task_name(&raw_task_name, &name_map);
                     let score: f64 = row.get(1)?;
                     let create_date: String = row.get(2)?;
+                    // No playId selected in this fallback query: the legacy
+                    // key stays primary (it is what existing runs are stored under).
+                    let legacy_name = clean_aimlab_task_name(&raw_task_name, &HashMap::new());
+                    let (source_file, source_file_aliases) = aimlab_source_keys_with_variants(
+                        &[&cleaned_task_name, &legacy_name, &raw_task_name],
+                        score,
+                        &create_date,
+                        None,
+                    );
                     Ok(KovaakRun {
                         scenario: cleaned_task_name,
                         score,
                         sens: default_sens_cm,
                         fov: default_fov,
                         datetime: create_date,
-                        source_file: "AimLab_SQLite".to_string(),
+                        source_file,
+                        game: "aimlab".to_string(),
+                        source_file_aliases,
                         ..Default::default()
                     })
                 })
@@ -1029,7 +1179,6 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
 
             for run in runs_iter.flatten() {
                 let mut r = run;
-                r.source_file = format!("AimLab_{}_{}_{}", r.scenario, r.score, r.datetime).replace(' ', "_");
                 if let Ok(ndt) = NaiveDateTime::parse_from_str(&r.datetime, "%Y-%m-%d %H:%M:%S") {
                     r.datetime = ndt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
                 }
@@ -1045,41 +1194,34 @@ pub fn sync_aimlab_sqlite(app: AppHandle) -> Result<ImportStats, String> {
     process_runs(&app, runs_result?)
 }
 
-#[tauri::command]
-pub fn import_aimlab_csv(app: AppHandle, path: String) -> Result<ImportStats, String> {
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(true)
-        .from_path(&path)
-        .map_err(|e| err_d("csv_parse_failed", e))?;
-
-    let fallback_dpi = {
-        let state: State<AppState> = app.state();
-        let s = state.settings.lock().unwrap();
-        if s.mouse_dpi > 0.0 { s.mouse_dpi } else { 800.0 }
-    };
-
-    let mut name_map = cached_scenario_map(false);
+/// Parses an Aim Lab CSV export into runs (pure; no AppHandle). The dedupe
+/// key is content-based; the old index-based key for the current file is
+/// kept as an alias and `dedupe_by_content` lets the store recognise runs
+/// stored under older index keys, so re-imports do not duplicate history.
+pub fn parse_aimlab_csv<R: std::io::Read>(
+    reader: R,
+    file_name: &str,
+    fallback_dpi: f64,
+    name_map: &mut HashMap<String, String>,
+) -> Vec<KovaakRun> {
     let mut name_map_refreshed = false;
     let mut parsed_runs = Vec::new();
-    let file_name = PathBuf::from(&path)
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let mut csv_reader = csv::ReaderBuilder::new().has_headers(true).from_reader(reader);
 
-    for (i, result) in reader.deserialize::<AimlabCsvRecord>().enumerate() {
+    for (i, result) in csv_reader.deserialize::<AimlabCsvRecord>().enumerate() {
         if let Ok(record) = result {
+            let raw_create_date = record.create_date.clone();
             let mut datetime = record.create_date;
             if let Ok(ndt) = NaiveDateTime::parse_from_str(&datetime, "%Y-%m-%d %H:%M:%S") {
                 datetime = ndt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
             }
 
             // Nome fora do mapa cacheado: recarrega o mapa uma única vez por importação.
-            if !name_map_refreshed && task_name_unmapped(&record.task_name, &name_map) {
-                name_map = cached_scenario_map(true);
+            if !name_map_refreshed && task_name_unmapped(&record.task_name, name_map) {
+                *name_map = cached_scenario_map(true);
                 name_map_refreshed = true;
             }
-            let cleaned_task_name = clean_aimlab_task_name(&record.task_name, &name_map);
+            let cleaned_task_name = clean_aimlab_task_name(&record.task_name, name_map);
             let raw_sens = record.sens.unwrap_or(0.0);
             // O parser não chuta mais a escala (sem escala, fora de 5..=150 devolve 0.0). O CSV do
             // Aim Lab não declara escala, então preservamos o comportamento antigo explicitamente:
@@ -1098,12 +1240,44 @@ pub fn import_aimlab_csv(app: AppHandle, path: String) -> Result<ImportStats, St
                 sens,
                 fov: 0.0,
                 datetime,
-                source_file: format!("CSV_{}_{}", file_name, i),
+                source_file: aimlab_csv_content_key(
+                    &record.task_name,
+                    record.score,
+                    &raw_create_date,
+                    record.sens,
+                ),
+                game: "aimlab".to_string(),
+                source_file_aliases: vec![format!("CSV_{}_{}", file_name, i)],
+                dedupe_by_content: true,
                 ..Default::default()
             });
         }
     }
 
+    parsed_runs
+}
+
+#[tauri::command]
+pub fn import_aimlab_csv(app: AppHandle, path: String) -> Result<ImportStats, String> {
+    let reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_path(&path)
+        .map_err(|e| err_d("csv_parse_failed", e))?;
+
+    let fallback_dpi = {
+        let state: State<AppState> = app.state();
+        let s = state.settings.lock().unwrap();
+        if s.mouse_dpi > 0.0 { s.mouse_dpi } else { 800.0 }
+    };
+
+    let mut name_map = cached_scenario_map(false);
+    let file_name = PathBuf::from(&path)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    let parsed_runs = parse_aimlab_csv(reader.into_inner(), &file_name, fallback_dpi, &mut name_map);
     process_runs(&app, parsed_runs)
 }
 
@@ -1290,9 +1464,113 @@ mod tests {
         assert_eq!(run.score, 1181.0);
         assert_eq!(run.sens, 33.3);
         assert_eq!(run.datetime, "2026-06-13T21:06:40Z");
-        assert_eq!(run.source_file, "AimLab_rA_Twoshot_Narrow_1181_2026-06-13_21:06:40");
+        // Keyed by play id (here the file stem); the old key stays as an alias.
+        assert_eq!(run.source_file, "AimLab_play_test_aimlab_replay");
+        assert!(run
+            .source_file_aliases
+            .contains(&"AimLab_rA_Twoshot_Narrow_1181_2026-06-13_21:06:40".to_string()));
 
         let _ = fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn aimlab_source_keys_prefer_play_id_and_alias_legacy() {
+        let (primary, aliases) =
+            aimlab_source_keys("VT Pasu", 1181.0, "2026-06-13 21:06:40", Some("play-123"));
+        assert_eq!(primary, "AimLab_play_play-123");
+        assert_eq!(aliases, vec!["AimLab_VT_Pasu_1181_2026-06-13_21:06:40".to_string()]);
+
+        // No playId: legacy key stays primary, no aliases.
+        let (primary, aliases) = aimlab_source_keys("VT Pasu", 1181.0, "2026-06-13 21:06:40", None);
+        assert_eq!(primary, "AimLab_VT_Pasu_1181_2026-06-13_21:06:40");
+        assert!(aliases.is_empty());
+
+        // Blank playId counts as absent.
+        let (primary, _) = aimlab_source_keys("VT Pasu", 1.0, "2026-01-01 00:00:00", Some("  "));
+        assert!(primary.starts_with("AimLab_VT_Pasu_"));
+    }
+
+    #[test]
+    fn aimlab_source_keys_with_variants_covers_all_three_legacy_names() {
+        // Bug2b: resolved (workshop), legacy-cleaned (empty map) and raw names
+        // can all be the <name> in an old stored AimLab_<name>_<score>_<date> key.
+        let (primary, aliases) = aimlab_source_keys_with_variants(
+            &["VT Floating Dots", "VT Float", "CsLevel.VT Empyrean.VT Float.QZWM5U"],
+            1181.0,
+            "2026-06-13 21:06:40",
+            Some("play-123"),
+        );
+        assert_eq!(primary, "AimLab_play_play-123");
+        assert!(aliases.contains(&aimlab_legacy_key("VT Floating Dots", 1181.0, "2026-06-13 21:06:40")));
+        assert!(aliases.contains(&aimlab_legacy_key("VT Float", 1181.0, "2026-06-13 21:06:40")));
+        assert!(aliases.contains(&aimlab_legacy_key("CsLevel.VT Empyrean.VT Float.QZWM5U", 1181.0, "2026-06-13 21:06:40")));
+        assert_eq!(aliases.len(), 3);
+
+        // No playId: resolved legacy key is primary, other variants are aliases.
+        let (primary, aliases) = aimlab_source_keys_with_variants(
+            &["VT Float", "VT Float", "CsLevel.VT Empyrean.VT Float.QZWM5U"],
+            1181.0,
+            "2026-06-13 21:06:40",
+            None,
+        );
+        assert_eq!(primary, aimlab_legacy_key("VT Float", 1181.0, "2026-06-13 21:06:40"));
+        assert_eq!(aliases, vec![aimlab_legacy_key("CsLevel.VT Empyrean.VT Float.QZWM5U", 1181.0, "2026-06-13 21:06:40")]);
+    }
+
+    #[test]
+    fn aimlab_csv_keys_depend_on_content_not_row_index() {
+        let csv_a = "TaskName,Score,Sens,CreateDate\nVT Pasu,1000,40,2026-01-01 10:00:00\nSixshot,900,35,2026-01-01 11:00:00\n";
+        let csv_b = "TaskName,Score,Sens,CreateDate\nSixshot,900,35,2026-01-01 11:00:00\nNew Run,500,40,2026-01-02 09:00:00\nVT Pasu,1000,40,2026-01-01 10:00:00\n";
+        let mut map = HashMap::new();
+        let runs_a = parse_aimlab_csv(csv_a.as_bytes(), "export.csv", 800.0, &mut map);
+        let mut map2 = HashMap::new();
+        let runs_b = parse_aimlab_csv(csv_b.as_bytes(), "export.csv", 800.0, &mut map2);
+
+        assert_eq!(runs_a.len(), 2);
+        assert!(runs_a.iter().all(|r| r.game == "aimlab"));
+        assert!(runs_a.iter().all(|r| r.dedupe_by_content));
+        // Old index key kept as alias for the current file.
+        assert_eq!(runs_a[0].source_file_aliases, vec!["CSV_export.csv_0".to_string()]);
+        assert!(runs_a[0].source_file.starts_with("AimLabCSV_"));
+
+        let keys_a: std::collections::HashSet<&str> =
+            runs_a.iter().map(|r| r.source_file.as_str()).collect();
+        let pasu_b = runs_b.iter().find(|r| r.scenario == "VT Pasu").expect("pasu in b");
+        assert!(keys_a.contains(pasu_b.source_file.as_str()), "content key survives row insertion above it");
+        // ...while its old index alias moved (index 2 now), which is exactly why
+        // the index alias alone is not enough (content dedupe covers it).
+        assert_eq!(pasu_b.source_file_aliases, vec!["CSV_export.csv_2".to_string()]);
+    }
+
+    #[test]
+    fn replay_without_timestamp_uses_file_mtime_never_now() {
+        let tmp = std::env::temp_dir().join(format!("test_aimlab_replay_nomtime_{}.json", std::process::id()));
+        let sample = r#"{"score": 500.0, "taskName": "VT Pasu", "userSettings": {"controlSettings": {"gameProfile": "VALORANT", "mouseCounts": 800, "mouseSensitivityX": 0.3, "fieldOfView": 103}}}"#;
+        fs::write(&tmp, sample).unwrap();
+
+        let run = parse_aimlab_replay_file(&tmp, &HashMap::new(), 800.0).expect("should parse replay");
+        let modified = fs::metadata(&tmp).unwrap().modified().unwrap();
+        let expected: DateTime<Utc> = modified.into();
+        assert_eq!(run.datetime, expected.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+        assert_eq!(run.game, "aimlab");
+        // File stem is the playId; legacy key (with the mtime-derived date) is the alias.
+        assert_eq!(run.source_file, aimlab_play_key(tmp.file_stem().unwrap().to_str().unwrap()));
+        assert_eq!(run.source_file_aliases.len(), 1);
+        assert!(run.source_file_aliases[0].starts_with("AimLab_VT_Pasu_500_"));
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn replay_with_embedded_play_id_uses_it() {
+        let tmp = std::env::temp_dir().join(format!("test_aimlab_replay_playid_{}.json", std::process::id()));
+        let sample = r#"{"score": 700.0, "playId": "embedded-42", "taskName": "VT Pasu", "endedAt": 1781384800158}"#;
+        fs::write(&tmp, sample).unwrap();
+        let run = parse_aimlab_replay_file(&tmp, &HashMap::new(), 800.0).expect("should parse replay");
+        assert_eq!(run.source_file, "AimLab_play_embedded-42");
+        assert_eq!(run.game, "aimlab");
+        assert_eq!(run.source_file_aliases.len(), 1);
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -1307,7 +1585,7 @@ mod tests {
                     name: "VT Suave".into(),
                     category: "Flick Tech".into(),
                     subcategory: "Speed".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "s1".into(),
@@ -1325,7 +1603,7 @@ mod tests {
                     name: "CsLevel.Lowgravity56.VT Suave.RX1H0T".into(),
                     category: "Click Timing".into(),
                     subcategory: "Precision".into(),
-                    intent_cue: None,
+                    intent_cue: None, source: None, scenario_key: None,
                     sessions: vec![
                         Session {
                             id: "s2".into(),

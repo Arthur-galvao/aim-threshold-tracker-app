@@ -395,6 +395,33 @@ describe("sens-analytics", () => {
       assert.equal(consistency.empiricalSens, 50.0);
     });
 
+    it("no eligible bin (isolated runs): confidence insufficient and no plausible range", () => {
+      // 8 single runs, each isolated by 5 lattice steps: kernel support ~1 < 3.
+      const runs: RunDataPoint[] = Array.from({ length: 8 }, (_, i) => ({
+        sens: 25 * Math.pow(1.05, 5 * i),
+        score: 800 + i * 40,
+      }));
+      const prediction = predictOptimalSensitivity(runs, "neutro");
+      assert.ok(prediction !== null);
+      assert.equal(prediction.confidence, "insufficient");
+      assert.equal(prediction.plausibleRange, null);
+      assert.ok(prediction.reasons?.includes("randomizer.reasonSparseBins"));
+    });
+
+    it("plausible range spans exactly the eligible bins overlapping the best bin", () => {
+      const runs: RunDataPoint[] = [];
+      for (let i = 0; i < 10; i++) runs.push({ sens: 41.14, score: 1000 });
+      for (let i = 0; i < 10; i++) runs.push({ sens: 50.0, score: 990 });
+      for (let i = 0; i < 10; i++) runs.push({ sens: 90.0, score: 600 });
+
+      const prediction = predictOptimalSensitivity(runs, "neutro");
+      assert.ok(prediction !== null);
+      assert.equal(prediction.empiricalSens, 41.14);
+      assert.ok(prediction.plausibleRange !== null);
+      assert.equal(prediction.plausibleRange!.low, 41.14);
+      assert.equal(prediction.plausibleRange!.high, 50.0);
+    });
+
     it("reexports kernelSupport from sens-model and verifies support computation", () => {
       assert.equal(typeof kernelSupport, "function");
     });

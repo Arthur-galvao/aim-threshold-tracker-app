@@ -10,7 +10,7 @@
 //!
 //! Erros são CÓDIGOS curtos ("empty_name", "task_not_found", ...), nunca frases.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, RwLock};
@@ -51,6 +51,11 @@ impl DataCore {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Reads under the lock without cloning the whole store.
+    pub fn read<R>(&self, f: impl FnOnce(&AppData) -> R) -> R {
+        f(&self.data.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Cópia consistente `(revisão, dados)`: a revisão só muda com o lock de escrita,
@@ -122,6 +127,8 @@ pub fn create_task(
             .to_string(),
         sessions: Vec::new(),
         intent_cue: None,
+        source: None,
+        scenario_key: None,
     };
     let id = task.id.clone();
     data.active_task_id = Some(id.clone());
@@ -321,15 +328,31 @@ pub struct RunOutcome {
     pub is_new_task: bool,
 }
 
+/// Sessions store local wall-clock time without an offset. Central run files
+/// carry UTC instants, so those are converted; other trainers already write local time.
+/// The stored time is when the round ended (start + duration): the game day is
+/// decided by the end, which matters for a round that crosses the 04:00 rollover.
+fn session_wall_time(run: &KovaakRun) -> String {
+    if run.scenario_key.is_some() {
+        if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(run.datetime.trim()) {
+            let duration_ms = (run.stats.fight_time.unwrap_or(0.0).max(0.0) * 1000.0) as i64;
+            let ended = instant + chrono::Duration::milliseconds(duration_ms.min(86_400_000));
+            return ended.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string();
+        }
+    }
+    run.datetime.clone()
+}
+
 fn session_from_run(run: &KovaakRun) -> Session {
+    let wall_time = session_wall_time(run);
     Session {
         id: unique_id("sess"),
-        date: run.datetime.get(..10).unwrap_or("").to_string(),
+        date: wall_time.get(..10).unwrap_or("").to_string(),
         sens: run.sens,
         pb: run.score,
         threshold: 0.0,
         source_file: Some(run.source_file.clone()),
-        datetime: (run.datetime.len() >= 19).then(|| run.datetime[..19].to_string()),
+        datetime: wall_time.get(..19).map(str::to_string),
         game: (!run.game.is_empty()).then(|| run.game.clone()),
         fov: (run.fov > 0.0).then_some(run.fov),
         shots: run.stats.shots,
@@ -350,7 +373,125 @@ fn session_from_run(run: &KovaakRun) -> Session {
         roll_center_cm: run.roll_center_cm,
         lattice_k: run.lattice_k,
         run_mode: run.run_mode.clone(),
+        scenario_key: run.scenario_key.clone(),
+        run_completed: run.completed,
+        presented: run.stats.presented,
+        clean_hits: run.stats.clean_hits,
+        aim_misses: run.stats.aim_misses,
+        movement_misses: run.stats.movement_misses,
+        timeouts: run.stats.timeouts,
+        ad_presented: run.stats.ad_presented,
+        ad_clean_hits: run.stats.ad_clean_hits,
+        da_presented: run.stats.da_presented,
+        da_clean_hits: run.stats.da_clean_hits,
+        median_reversal_to_shot_ms: run.stats.median_reversal_to_shot_ms,
+        overlaps: run.stats.overlaps,
+        p1_fps: run.stats.p1_fps,
+        in_game_sens: run.stats.in_game_sens,
+        first_shots: run.stats.first_shots,
+        first_shot_hits: run.stats.first_shot_hits,
+        first_shots_known: run.stats.first_shots_known,
+        first_shot_hits_known: run.stats.first_shot_hits_known,
+        steady_first_shots: run.stats.steady_first_shots,
+        steady_first_shot_hits: run.stats.steady_first_shot_hits,
         ..Default::default()
+    }
+}
+
+/// Scenario identity match between a stored task and an incoming run.
+/// Central runs (with `scenario_key`) match only by (trainer=`game`, key) —
+/// never by display name — so they cannot merge with a same-named KovaaK's
+/// or Aim Lab scenario. Legacy runs match by name only against legacy tasks.
+fn task_matches_run(task: &Task, run: &KovaakRun) -> bool {
+    match &run.scenario_key {
+        Some(key) => {
+            task.scenario_key.as_deref() == Some(key.trim())
+                && task.source.as_deref() == Some(run.game.trim())
+        }
+        None => {
+            task.scenario_key.is_none()
+                && task.name.trim().eq_ignore_ascii_case(run.scenario.trim())
+        }
+    }
+}
+
+fn norm_scenario_key(s: &str) -> String {
+    s.trim().to_ascii_lowercase()
+}
+
+/// Content fingerprint for `dedupe_by_content` runs (scenario + score +
+/// datetime truncated to seconds + sens). Lets an import recognise runs
+/// stored under older index-based keys (e.g. Aim Lab CSV `CSV_file_index`).
+fn content_fingerprint(scenario: &str, score: f64, datetime: &str, sens: f64) -> String {
+    let dt = if datetime.len() >= 19 { &datetime[..19] } else { datetime };
+    format!(
+        "{}|{:x}|{}|{:x}",
+        norm_scenario_key(scenario),
+        score.to_bits(),
+        dt,
+        sens.to_bits()
+    )
+}
+
+fn session_content_fingerprint(task_name: &str, session: &Session) -> String {
+    let dt = session.datetime.as_deref().unwrap_or(&session.date);
+    content_fingerprint(task_name, session.pb, dt, session.sens)
+}
+
+fn date_only(s: &str) -> &str {
+    s.get(..10).unwrap_or(s)
+}
+
+/// Date-only fingerprint, ONLY for stored sessions with no datetime (legacy
+/// rows): scenario + score + sens + calendar day. An incoming run carries a
+/// full timestamp, so the full fingerprint can never match those rows.
+fn session_date_only_fingerprint(task_name: &str, session: &Session) -> Option<String> {
+    if session.datetime.as_deref().is_some_and(|d| !d.is_empty()) {
+        return None;
+    }
+    if session.date.is_empty() {
+        return None;
+    }
+    Some(content_fingerprint(task_name, session.pb, date_only(&session.date), session.sens))
+}
+
+fn run_date_only_fingerprint(run: &KovaakRun) -> String {
+    content_fingerprint(&run.scenario, run.score, date_only(&run.datetime), run.sens)
+}
+
+/// Index of an existing session matching `run` by primary key, legacy alias,
+/// or (when flagged) content fingerprint. Returns `(task idx, session idx)`.
+fn find_existing_run(data: &AppData, run: &KovaakRun) -> Option<(usize, usize)> {
+    let fingerprint = run.dedupe_by_content.then(|| {
+        content_fingerprint(&run.scenario, run.score, &run.datetime, run.sens)
+    });
+    let date_fingerprint = run.dedupe_by_content.then(|| run_date_only_fingerprint(run));
+    for (ti, task) in data.tasks.iter().enumerate() {
+        for (si, session) in task.sessions.iter().enumerate() {
+            if let Some(sf) = session.source_file.as_deref() {
+                if sf == run.source_file || run.source_file_aliases.iter().any(|a| a == sf) {
+                    return Some((ti, si));
+                }
+            }
+            if let Some(fp) = &fingerprint {
+                if *fp == session_content_fingerprint(&task.name, session) {
+                    return Some((ti, si));
+                }
+            }
+            if let Some(fp) = &date_fingerprint {
+                if session_date_only_fingerprint(&task.name, session).as_ref() == Some(fp) {
+                    return Some((ti, si));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn task_identity_key(source: Option<&str>, scenario_key: Option<&str>, name: &str) -> String {
+    match scenario_key {
+        Some(key) => format!("id:{}|{}", source.unwrap_or("").trim(), key.trim()),
+        None => format!("name:{}", name.trim().to_ascii_lowercase()),
     }
 }
 
@@ -362,18 +503,20 @@ fn new_task_for_run(run: &KovaakRun, session: Session) -> Task {
         subcategory: DEFAULT_SUBCATEGORY.to_string(),
         sessions: vec![session],
         intent_cue: None,
+        // Identity only for central-aim-run runs; legacy tasks stay None.
+        source: run
+            .scenario_key
+            .as_ref()
+            .map(|_| run.game.trim().to_string())
+            .filter(|g| !g.is_empty()),
+        scenario_key: run.scenario_key.as_ref().map(|k| k.trim().to_string()),
     }
 }
 
 /// Run ao vivo. Dedupe por `source_file` DENTRO do lock: devolve `None` se já existe.
 /// Tarefa nova (ou nenhuma ativa) passa a ser a ativa, como o front fazia antes.
 pub fn add_run(data: &mut AppData, run: &KovaakRun) -> Option<RunOutcome> {
-    let already = data.tasks.iter().any(|t| {
-        t.sessions
-            .iter()
-            .any(|s| s.source_file.as_deref() == Some(run.source_file.as_str()))
-    });
-    if already {
+    if find_existing_run(data, run).is_some() {
         return None;
     }
 
@@ -383,7 +526,7 @@ pub fn add_run(data: &mut AppData, run: &KovaakRun) -> Option<RunOutcome> {
     if let Some(task) = data
         .tasks
         .iter_mut()
-        .find(|t| t.name.trim().eq_ignore_ascii_case(run.scenario.trim()))
+        .find(|t| task_matches_run(t, run))
     {
         task.sessions.push(session);
         let task_id = task.id.clone();
@@ -418,19 +561,59 @@ pub fn add_runs_batch(
     mut fix_existing: impl FnMut(&mut Session, &KovaakRun) -> bool,
 ) -> BatchOutcome {
     let mut by_source: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut by_content: HashMap<String, (usize, usize)> = HashMap::new();
+    // Legacy stored sessions without datetime, by date-only fingerprint.
+    // Each entry is consumed at most once per batch (pop_front), so distinct
+    // same-day runs are not collapsed beyond the stored legacy count.
+    let mut by_date_content: HashMap<String, VecDeque<(usize, usize)>> = HashMap::new();
+    // Identity index: legacy tasks by normalized name, central tasks only by
+    // (source, scenarioKey) — see task_matches_run.
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (ti, task) in data.tasks.iter().enumerate() {
-        by_name.entry(task.name.trim().to_ascii_lowercase()).or_insert(ti);
+        let id_key = task_identity_key(task.source.as_deref(), task.scenario_key.as_deref(), &task.name);
+        by_name.entry(id_key).or_insert(ti);
         for (si, session) in task.sessions.iter().enumerate() {
             if let Some(sf) = &session.source_file {
                 by_source.entry(sf.clone()).or_insert((ti, si));
+            }
+            by_content
+                .entry(session_content_fingerprint(&task.name, session))
+                .or_insert((ti, si));
+            if let Some(fp) = session_date_only_fingerprint(&task.name, session) {
+                by_date_content.entry(fp).or_default().push_back((ti, si));
             }
         }
     }
 
     let mut out = BatchOutcome::default();
     for run in runs {
-        if let Some(&(ti, si)) = by_source.get(&run.source_file) {
+        let existing = by_source.get(&run.source_file).copied().or_else(|| {
+            run.source_file_aliases
+                .iter()
+                .find_map(|alias| by_source.get(alias).copied())
+        }).or_else(|| {
+            run.dedupe_by_content.then(|| {
+                content_fingerprint(&run.scenario, run.score, &run.datetime, run.sens)
+            }).and_then(|fp| by_content.get(&fp).copied())
+        }).or_else(|| {
+            if !run.dedupe_by_content {
+                return None;
+            }
+            let fp = run_date_only_fingerprint(run);
+            by_date_content.get_mut(&fp).and_then(|q| q.pop_front())
+        });
+        if let Some((ti, si)) = existing {
+            // Consume the matched stored session from the date-only queue too,
+            // whichever path matched it, so it cannot dedupe a second run.
+            let stored_fp = session_date_only_fingerprint(
+                &data.tasks[ti].name.clone(),
+                &data.tasks[ti].sessions[si].clone(),
+            );
+            if let Some(fp) = stored_fp {
+                if let Some(q) = by_date_content.get_mut(&fp) {
+                    q.retain(|&pos| pos != (ti, si));
+                }
+            }
             if fix_existing(&mut data.tasks[ti].sessions[si], run) {
                 out.new += 1;
             } else {
@@ -440,7 +623,11 @@ pub fn add_runs_batch(
         }
 
         let session = session_from_run(run);
-        let key = run.scenario.trim().to_ascii_lowercase();
+        let key = task_identity_key(
+            run.scenario_key.as_ref().map(|_| run.game.trim()),
+            run.scenario_key.as_deref(),
+            &run.scenario,
+        );
         let (ti, si) = match by_name.get(&key) {
             Some(&ti) => {
                 let task = &mut data.tasks[ti];
@@ -459,6 +646,8 @@ pub fn add_runs_batch(
             }
         };
         by_source.insert(run.source_file.clone(), (ti, si));
+        let fp = content_fingerprint(&run.scenario, run.score, &run.datetime, run.sens);
+        by_content.entry(fp).or_insert((ti, si));
         out.new += 1;
     }
     out
@@ -546,6 +735,8 @@ fn build_items(
                     subcategory: DEFAULT_SUBCATEGORY.to_string(),
                     sessions: Vec::new(),
                     intent_cue: None,
+                    source: None,
+                    scenario_key: None,
                 });
                 task_ids.insert(key, id.clone());
                 id
@@ -611,6 +802,11 @@ pub fn sync_game_playlists(
 
     let mut task_ids: HashMap<String, String> = HashMap::new();
     for task in &data.tasks {
+        // Central (openVaim) tasks are identified by scenario_key, never by
+        // display name: a same-named game playlist item must not attach here.
+        if task.scenario_key.is_some() {
+            continue;
+        }
         task_ids.entry(norm_key(&task.name)).or_insert_with(|| task.id.clone());
     }
     let mut playlist_idx: HashMap<String, usize> = HashMap::new();
@@ -980,6 +1176,229 @@ mod tests {
         assert_eq!(data.tasks[0].sessions.len(), 2);
         assert_eq!(data.tasks[0].sessions[0].date, "2026-10-12");
         assert_eq!(data.active_task_id.as_deref(), Some(first.0.task_id.as_str()));
+    }
+
+    #[test]
+    fn add_run_recognises_legacy_alias_key() {
+        // Existing run stored under the OLD Aim Lab key; the same play now
+        // arrives with a playId key plus the old key as alias: no duplicate.
+        let mut data = AppData::default();
+        let old = run("VT Pasu", "AimLab_VT_Pasu_100_2026-10-12_14:30:22");
+        assert!(add_run(&mut data, &old).is_some());
+
+        let mut incoming = run("VT Pasu", "AimLab_play_play-1");
+        incoming.source_file_aliases = vec!["AimLab_VT_Pasu_100_2026-10-12_14:30:22".to_string()];
+        assert!(add_run(&mut data, &incoming).is_none(), "alias must dedupe, not duplicate");
+        assert_eq!(data.tasks[0].sessions.len(), 1);
+    }
+
+    #[test]
+    fn batch_recognises_legacy_alias_and_csv_content_keys() {
+        let mut data = AppData::default();
+        // Stored under OLD keys: Aim Lab legacy play key and Aim Lab CSV index key.
+        let legacy_play = run("VT Pasu", "AimLab_VT_Pasu_100_2026-10-12_14:30:22");
+        let legacy_csv = run("Sixshot", "CSV_export.csv_7");
+        add_runs_batch(&mut data, &[legacy_play, legacy_csv], |_, _| false);
+        assert_eq!(data.tasks.len(), 2);
+
+        // Same plays with new keys: playId key + legacy alias; CSV content key
+        // (different row index now, so the index alias misses, content hits).
+        let mut by_play = run("VT Pasu", "AimLab_play_play-1");
+        by_play.source_file_aliases = vec!["AimLab_VT_Pasu_100_2026-10-12_14:30:22".to_string()];
+        let mut by_csv = run("Sixshot", "AimLabCSV_deadbeef01234567");
+        by_csv.source_file_aliases = vec!["CSV_export.csv_3".to_string()];
+        by_csv.dedupe_by_content = true;
+        let out = add_runs_batch(&mut data, &[by_play, by_csv], |_, _| false);
+        assert_eq!(out, BatchOutcome { new: 0, skipped: 2 }, "old imports must not duplicate");
+        let total: usize = data.tasks.iter().map(|t| t.sessions.len()).sum();
+        assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn batch_date_only_dedupe_for_legacy_session_without_datetime_consumes_once() {
+        // Bug2a reproduction: stored legacy session has datetime None and only
+        // date="2026-10-12"; incoming runs have full timestamps, same
+        // scenario/score/sens. First must dedupe, second (genuinely different
+        // run, same day) must NOT be collapsed beyond the one stored session.
+        let mut data = AppData::default();
+        data.tasks.push(Task {
+            id: "legacy".into(),
+            name: "VT Pasu".into(),
+            sessions: vec![Session {
+                id: "s-legacy".into(),
+                date: "2026-10-12".into(),
+                sens: 40.0,
+                pb: 100.0,
+                threshold: 0.0,
+                source_file: Some("AimLab_VT_Pasu_100_2026-10-12_14:30:22".into()),
+                datetime: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut first = run("VT Pasu", "AimLab_play_play-1");
+        first.dedupe_by_content = true;
+        let mut second = run("VT Pasu", "AimLab_play_play-2");
+        second.dedupe_by_content = true;
+        // Single incoming run first: must match the legacy stored session by
+        // date-only (same day/score/sens), not be added as new.
+        let mut solo_data = data.clone();
+        let solo = add_runs_batch(&mut solo_data, &[first.clone()], |_, _| false);
+        assert_eq!(solo, BatchOutcome { new: 0, skipped: 1 }, "legacy date-only session must dedupe the full-timestamp incoming run");
+        assert_eq!(solo_data.tasks[0].sessions.len(), 1);
+        let out = add_runs_batch(&mut data, &[first, second], |_, _| false);
+        assert_eq!(out, BatchOutcome { new: 1, skipped: 1 }, "one stored legacy session consumes exactly one incoming run");
+        assert_eq!(data.tasks[0].sessions.len(), 2);
+    }
+
+    #[test]
+    fn batch_date_only_dedupe_requires_same_day_scenario_score_and_sens() {
+        let mut data = AppData::default();
+        data.tasks.push(Task {
+            id: "legacy".into(),
+            name: "VT Pasu".into(),
+            sessions: vec![Session {
+                id: "s-legacy".into(),
+                date: "2026-10-12".into(),
+                sens: 40.0,
+                pb: 100.0,
+                threshold: 0.0,
+                source_file: Some("AimLab_VT_Pasu_100_2026-10-12_14:30:22".into()),
+                datetime: None,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut diff_day = run("VT Pasu", "AimLab_play_other-day");
+        diff_day.datetime = "2026-10-13T14:30:22".into();
+        diff_day.dedupe_by_content = true;
+        let mut diff_sens = run("VT Pasu", "AimLab_play_other-sens");
+        diff_sens.sens = 41.0;
+        diff_sens.dedupe_by_content = true;
+        let out = add_runs_batch(&mut data, &[diff_day, diff_sens], |_, _| false);
+        assert_eq!(out, BatchOutcome { new: 2, skipped: 0 });
+    }
+
+    #[test]
+    fn sync_game_playlists_excludes_central_tasks_from_name_index() {
+        // Bug4 reproduction: a KovaaK playlist item named like an openVaim
+        // (scenario_key) task must create/attach a legacy task, not the keyed one.
+        let mut data = AppData::default();
+        data.tasks.push(Task {
+            id: "central-task".into(),
+            name: "Shared Name".into(),
+            source: Some("openvaim".into()),
+            scenario_key: Some("strafe-shared".into()),
+            ..Default::default()
+        });
+        let out = sync_game_playlists(&mut data, &[game("Routine", &[("Shared Name", 1.0)])], &[]).unwrap();
+        assert_eq!(out, SyncOutcome { imported: 1, total: 1 });
+        assert_eq!(data.tasks.len(), 2, "keyed task must not be reused by name");
+        let item_task_id = data.playlists[0].items[0].task_id.clone();
+        assert_ne!(item_task_id, "central-task");
+        let attached = data.tasks.iter().find(|t| t.id == item_task_id).unwrap();
+        assert_eq!(attached.scenario_key, None);
+    }
+
+    fn central_run(scenario: &str, key: &str, trainer: &str, run_id: &str) -> KovaakRun {
+        KovaakRun {
+            scenario: scenario.into(),
+            score: 812.5,
+            sens: 38.2,
+            fov: 0.0,
+            datetime: "2026-12-13T18:00:00Z".into(),
+            source_file: format!("CentralAimRun_{run_id}"),
+            game: trainer.into(),
+            scenario_key: Some(key.into()),
+            completed: Some(true),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn central_run_instants_are_stored_as_local_wall_time() {
+        use chrono::TimeZone;
+        let mut data = AppData::default();
+        let mut run = central_run("A-D reversal, 1 tap", "strafe-ad-reversal", "openvaim", "id-tz");
+        run.datetime = "2026-12-13T01:30:00.500Z".into();
+        add_run(&mut data, &run).expect("recorded");
+        let expected = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 1, 30, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let session = &data.tasks[0].sessions[0];
+        assert_eq!(session.datetime.as_deref(), Some(expected.as_str()));
+        assert_eq!(session.date, expected[..10]);
+
+        // With a duration, the stored time is the end of the round.
+        run.stats.fight_time = Some(60.0);
+        let end = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 13, 1, 31, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        assert_eq!(session_wall_time(&run), end);
+
+        // Other trainers already write local time: stored as is.
+        let mut other = central_run("KovaaK", "x", "kovaak", "id-k");
+        other.scenario_key = None;
+        other.datetime = "2026-12-13T01:30:00".into();
+        assert_eq!(session_wall_time(&other), "2026-12-13T01:30:00");
+    }
+
+    #[test]
+    fn central_runs_match_by_trainer_and_scenario_key_never_by_name() {
+        let mut data = AppData::default();
+        // Legacy KovaaK task with the same display name.
+        let legacy = run("A-D reversal, 1 tap", "kovaak.csv");
+        assert!(add_run(&mut data, &legacy).is_some());
+
+        // Central run with the same display name must NOT merge into it.
+        let c1 = central_run("A-D reversal, 1 tap", "strafe-ad-reversal", "openvaim", "id-1");
+        let out1 = add_run(&mut data, &c1).expect("central run recorded");
+        assert!(out1.is_new_task, "same name, different identity -> new task");
+        assert_eq!(data.tasks.len(), 2);
+        let central_task = data.tasks.iter().find(|t| t.scenario_key.as_deref() == Some("strafe-ad-reversal")).unwrap();
+        assert_eq!(central_task.source.as_deref(), Some("openvaim"));
+
+        // Same identity, renamed display name: same task.
+        let c2 = central_run("Renamed display", "strafe-ad-reversal", "openvaim", "id-2");
+        let out2 = add_run(&mut data, &c2).expect("second central run recorded");
+        assert_eq!(out2.task_id, out1.task_id);
+        assert!(!out2.is_new_task);
+
+        // Same key but different trainer: separate task.
+        let c3 = central_run("A-D reversal, 1 tap", "strafe-ad-reversal", "othertrainer", "id-3");
+        let out3 = add_run(&mut data, &c3).expect("third central run recorded");
+        assert!(out3.is_new_task);
+        assert_eq!(data.tasks.len(), 3);
+
+        // Dedupe by runId (source_file): replaying id-1 is a no-op.
+        assert!(add_run(&mut data, &c1).is_none());
+        let total: usize = data.tasks.iter().map(|t| t.sessions.len()).sum();
+        assert_eq!(total, 4);
+    }
+
+    #[test]
+    fn central_batch_keeps_identities_separate_and_dedupes_run_id() {
+        let mut data = AppData::default();
+        let batch = vec![
+            central_run("Same Name", "key-a", "openvaim", "b-1"),
+            central_run("Same Name", "key-a", "openvaim", "b-2"),
+            central_run("Same Name", "key-b", "openvaim", "b-3"),
+            central_run("Same Name", "key-a", "openvaim", "b-1"), // duplicate runId in batch
+            run("Same Name", "legacy.csv"),                        // legacy name match must not hit keyed tasks
+        ];
+        let out = add_runs_batch(&mut data, &batch, |_, _| false);
+        assert_eq!(out, BatchOutcome { new: 4, skipped: 1 });
+        assert_eq!(data.tasks.len(), 3);
+        let keyed_a = data.tasks.iter().find(|t| t.scenario_key.as_deref() == Some("key-a")).unwrap();
+        assert_eq!(keyed_a.sessions.len(), 2);
+        let legacy = data.tasks.iter().find(|t| t.scenario_key.is_none()).unwrap();
+        assert_eq!(legacy.sessions.len(), 1);
     }
 
     #[test]

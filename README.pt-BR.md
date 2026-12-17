@@ -20,6 +20,17 @@ Disponível para Windows. Não requer privilégios de administrador para instala
 - **Paletas de Tema Sincronizadas:** Quatro temas dinâmicos (`Cyber Lab`, `Tactical Emerald`, `Amethyst Purple` e `Obsidian Amber`) que sincronizam os acentos de vidro e a nebulosa espacial.
 - **Microinterações Táteis:** Deslizadores com física de mola, contadores numéricos exponenciais, simulador de catraca em tempo real e acordeão fluido no histórico de sessões.
 
+### Ciclo de Treino Diário
+- **Poucos minutos antes de jogar:** lê as rodadas do AimPro ao vivo, preenche uma meta curta do dia e abre o VALORANT quando você está aquecido. Aviso opcional quando o Riot Client abre; silêncio total durante o jogo.
+- **Primeira bala em primeiro lugar:** compara o acerto da primeira bala de hoje com o seu normal nas mesmas cenas e só diz que subiu ou caiu quando a diferença é maior que a sorte. Depois de 90 segundos na mesma cena, sugere outra.
+
+### Leitor de Partidas (replays do VALORANT)
+- **Seu ponto fraco, medido em partida real:** baixe o replay dentro do VALORANT e, com o jogo fechado, o app compara você com os outros nove jogadores em três habilidades: primeira bala, atirar parado e balas 2 a 4. Só aponta um ponto fraco quando a diferença é maior que a sorte.
+- **Qualquer agente, qualquer mapa, várias contas:** você diz qual jogador é você uma vez por conta.
+- **Offline e só leitura:** lê os arquivos `.vrf` que você salvou, nunca o jogo, e nada sai do seu computador. Os ids dos outros jogadores ficam no arquivo local e nunca aparecem na tela.
+- **Limites:** só modos padrão de cinco contra cinco. Uma atualização do jogo pode quebrar a leitura até o parser ser atualizado.
+- Leitura dos replays por [vrfkit](https://github.com/yakisoba0728/vrfkit) (Apache-2.0). Sem vínculo com a Riot Games.
+
 ### Rastreamento de Thresholds e Métricas
 - **Watcher em Tempo Real:** Detecta automaticamente a pasta de estatísticas do KovaaK's (via Steam) e processa novas partidas em tempo real a partir dos arquivos CSV.
 - **Catraca Dinâmica de Threshold:** Evolução sistemática sem regressão (`max(thresholdAnterior, candidato)`) baseada no histórico de desempenho individual, acompanhando Taxa de Sucesso (Hit Rate) e Sequência (Streak).

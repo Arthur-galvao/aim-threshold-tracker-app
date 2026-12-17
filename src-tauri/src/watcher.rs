@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -95,15 +96,154 @@ pub fn spawn(app: AppHandle, path: PathBuf) -> Result<WatcherHandle, String> {
     })
 }
 
-fn handle_event(app: &AppHandle, event: Event) {
-    if !matches!(event.kind, EventKind::Create(_)) {
+/// Watches the openVaim runs folder for the whole life of the app, whatever the
+/// KovaaK's monitor toggle says: a finished round must always count.
+pub fn spawn_central_runs(app: AppHandle) -> Result<(), String> {
+    watch_folder(crate::central_run::ensure_central_runs_dir(), move |event| {
+        handle_event(&app, event)
+    })
+}
+
+/// Watches the AimPro replay folder for the whole life of the app. When the
+/// folder does not exist yet, look again every 60 s until it appears.
+pub fn spawn_aimpro(app: AppHandle) -> Result<(), String> {
+    let mut first_look = true;
+    thread::Builder::new()
+        .name("aimpro-watcher".into())
+        .spawn(move || loop {
+            let catch_up = !std::mem::replace(&mut first_look, false);
+            let dir = crate::aimpro::aimpro_replays_dir();
+            if dir.exists() && dir.is_dir() {
+                let (tx, rx) = mpsc::channel::<Event>();
+                let watcher = notify::recommended_watcher(
+                    move |res: Result<Event, notify::Error>| {
+                        if let Ok(event) = res {
+                            let _ = tx.send(event);
+                        }
+                    },
+                );
+                if let Ok(mut watcher) = watcher {
+                    if watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                        // Rounds written while nothing was watching (the boot
+                        // import covers the first look).
+                        if catch_up {
+                            if let Err(e) = crate::aimpro::import_aimpro_runs(app.clone()) {
+                                eprintln!("[aimpro] catch-up import failed: {e}");
+                            }
+                        }
+                        let mut disconnected = false;
+                        loop {
+                            match rx.recv_timeout(Duration::from_secs(60)) {
+                                Ok(event) => handle_aimpro_event(&app, event),
+                                Err(RecvTimeoutError::Timeout) => {
+                                    if !dir.exists() {
+                                        break;
+                                    }
+                                }
+                                Err(RecvTimeoutError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        drop(watcher);
+                        if disconnected {
+                            thread::sleep(Duration::from_secs(60));
+                            continue;
+                        }
+                    } else {
+                        thread::sleep(Duration::from_secs(60));
+                    }
+                } else {
+                    thread::sleep(Duration::from_secs(60));
+                }
+            } else {
+                thread::sleep(Duration::from_secs(60));
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| err_d("watcher_start_failed", e))
+}
+
+/// Live-import acceptance for AimPro replay files: create, rename-to and
+/// data-modify events (a round file is written at round end and may still
+/// be flushing when the first event lands; processing retries and dedupes).
+fn aimpro_event_accepted(kind: &EventKind) -> bool {
+    matches!(kind, EventKind::Create(_))
+        || matches!(
+            kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any))
+        )
+        || matches!(kind, EventKind::Modify(ModifyKind::Data(_)))
+}
+
+fn handle_aimpro_event(app: &AppHandle, event: Event) {
+    if !aimpro_event_accepted(&event.kind) {
         return;
     }
     for path in event.paths {
+        if crate::aimpro::is_aimpro_replay_file(&path) {
+            let app = app.clone();
+            thread::spawn(move || {
+                let _ = crate::aimpro::process_new_aimpro_file(&app, &path);
+            });
+        }
+    }
+}
+
+fn watch_folder(dir: PathBuf, on_event: impl Fn(Event) + Send + 'static) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel::<Event>();
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        if let Ok(event) = res {
+            let _ = tx.send(event);
+        }
+    })
+    .map_err(|e| err_d("watcher_create_failed", e))?;
+    watcher
+        .watch(&dir, RecursiveMode::NonRecursive)
+        .map_err(|e| err_d("watch_dir_failed", format!("{}: {e}", dir.display())))?;
+    thread::Builder::new()
+        .name("central-runs-watcher".into())
+        .spawn(move || {
+            let _watcher = watcher; // dropping it would stop the events
+            for event in rx {
+                on_event(event);
+            }
+        })
+        .map_err(|e| err_d("watcher_start_failed", e))?;
+    Ok(())
+}
+
+/// Live-import acceptance for one path. `Create` keeps the existing behaviour
+/// for every file type. Central run files are written as `<runId>.json.tmp`
+/// then renamed to `<runId>.json`, which on Windows arrives as
+/// `Modify(Name(To))` (also `Both`/`Any`) rather than `Create`; those rename
+/// kinds are accepted for central run JSON paths only.
+fn event_accepted_for_path(kind: &EventKind, is_central_run: bool) -> bool {
+    if matches!(kind, EventKind::Create(_)) {
+        return true;
+    }
+    is_central_run
+        && matches!(
+            kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both | RenameMode::Any))
+        )
+}
+
+fn handle_event(app: &AppHandle, event: Event) {
+    for path in event.paths {
+        if !event_accepted_for_path(&event.kind, crate::central_run::is_central_run_json(&path)) {
+            continue;
+        }
         if is_stats_csv(&path) {
             let app = app.clone();
             thread::spawn(move || {
                 let _ = process_new_csv(&app, &path);
+            });
+        } else if crate::central_run::is_central_run_json(&path) {
+            let app = app.clone();
+            thread::spawn(move || {
+                let _ = crate::central_run::process_new_central_run_file(&app, &path);
             });
         } else if is_aimlab_replay_json(&path) {
             let app = app.clone();
@@ -500,6 +640,102 @@ mod tests {
             assert!(set.insert(id), "Colisão detectada na geração de IDs únicos");
         }
         assert_eq!(set.len(), 10_000);
+    }
+
+    #[test]
+    fn rename_modify_kinds_accepted_only_for_central_runs() {
+        let rename_to = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        let rename_both = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let rename_any = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
+        for kind in [&rename_to, &rename_both, &rename_any] {
+            assert!(event_accepted_for_path(kind, true), "{kind:?}");
+            assert!(!event_accepted_for_path(kind, false), "{kind:?} must stay rejected for csv/aimlab");
+        }
+        assert!(event_accepted_for_path(&EventKind::Create(notify::event::CreateKind::File), false));
+        assert!(event_accepted_for_path(&EventKind::Create(notify::event::CreateKind::File), true));
+        assert!(!event_accepted_for_path(
+            &EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            true
+        ));
+        assert!(!event_accepted_for_path(
+            &EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            true
+        ));
+    }
+
+    #[test]
+    fn watch_folder_keeps_delivering_after_it_returns() {
+        let dir = std::env::temp_dir().join(format!("central-watch-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        watch_folder(dir.clone(), move |event| {
+            for path in &event.paths {
+                if event_accepted_for_path(&event.kind, true) {
+                    let _ = tx.send(path.clone());
+                }
+            }
+        })
+        .unwrap();
+        for name in ["a.json", "b.json"] {
+            let tmp = dir.join(format!("{name}.tmp"));
+            fs::write(&tmp, "{}").unwrap();
+            fs::rename(&tmp, dir.join(name)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let path = rx.recv_timeout(left).expect("rename event must arrive");
+                if path.file_name().is_some_and(|f| f == name) {
+                    break;
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_watcher_sees_tmp_rename_for_central_run_json() {
+        use std::time::Instant;
+        let dir = std::env::temp_dir().join(format!(
+            "central-watcher-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+            if let Ok(event) = res {
+                let _ = tx.send(event);
+            }
+        })
+        .expect("watcher");
+        watcher.watch(&dir, RecursiveMode::NonRecursive).expect("watch");
+
+        let tmp_path = dir.join("run-123.json.tmp");
+        let final_path = dir.join("run-123.json");
+        fs::write(&tmp_path, "{}").unwrap();
+        // Let the watcher register the .tmp create before the rename lands.
+        thread::sleep(Duration::from_millis(300));
+        fs::rename(&tmp_path, &final_path).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = false;
+        while Instant::now() < deadline && !accepted {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(event) => {
+                    accepted = event.paths.iter().any(|p| {
+                        p == &final_path
+                            && crate::central_run::is_central_run_file(p, &dir)
+                            && event_accepted_for_path(&event.kind, true)
+                    });
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(watcher);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(accepted, "tmp+rename must produce an accepted event for the final .json path");
     }
 
     #[test]

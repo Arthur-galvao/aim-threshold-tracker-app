@@ -5,6 +5,7 @@ import { SettingsProvider, useSettings } from "@/hooks/useSettings";
 import { WatcherProvider, useWatcher } from "@/hooks/useKovaakWatcher";
 import { RandomizerProvider, useSensRandomizer } from "@/hooks/useSensRandomizer";
 import { LiveSessionProvider, useLiveSession } from "@/hooks/useLiveSession";
+import { LoopProvider, useLoop } from "@/hooks/useLoop";
 import { useScenarioMetaSync } from "@/hooks/useScenarioMetaSync";
 import { useWindowActivityGuard } from "@/hooks/useWindowActivityGuard";
 import { useTrayLabels } from "@/hooks/useTrayLabels";
@@ -12,41 +13,38 @@ import { TrackerWorkspaceProvider } from "@/context/TrackerWorkspaceContext";
 import { I18nProvider, useI18n } from "@/lib/i18n";
 import { ToastProvider, useToast, MigrationProgress, FocusPromptHost } from "@/components/ui";
 import { AppShell, type NavTab } from "@/components/shell";
-import { DashboardView } from "@/components/views/dashboard";
+import { TodayView } from "@/components/views/today";
+import { EvolutionView } from "@/components/views/evolution";
+import type { KovaaksSubTab } from "@/components/views/kovaaks";
 import { RecoveryNotice } from "@/components/dialogs/RecoveryNotice";
 import type { AppSettings, Playlist } from "@/lib/types";
 import { applyTheme, getStoredTheme, type AppTheme } from "@/lib/theme";
 
-// T8.9: views fora do caminho inicial (dashboard segue eager).
-const RandomizerView = lazy(() => import("@/components/views/randomizer"));
-const PlaylistView = lazy(() => import("@/components/views/playlist"));
-const LabView = lazy(() => import("@/components/views/lab"));
+const KovaaksView = lazy(() => import("@/components/views/kovaaks"));
 
-// T8.9: diálogos pesados só são baixados/montados na primeira abertura.
 const SessionSheet = lazy(() =>
-  import("@/components/dialogs/SessionSheet").then((m) => ({ default: m.SessionSheet }))
+  import("@/components/dialogs/SessionSheet").then((m) => ({ default: m.SessionSheet })),
 );
 const SettingsDialog = lazy(() =>
-  import("@/components/dialogs/SettingsDialog").then((m) => ({ default: m.SettingsDialog }))
+  import("@/components/dialogs/SettingsDialog").then((m) => ({ default: m.SettingsDialog })),
 );
 const NewScenarioDialog = lazy(() =>
-  import("@/components/dialogs/NewScenarioDialog").then((m) => ({ default: m.NewScenarioDialog }))
+  import("@/components/dialogs/NewScenarioDialog").then((m) => ({ default: m.NewScenarioDialog })),
 );
 const PlaylistManagerDialog = lazy(() =>
   import("@/components/dialogs/PlaylistManagerDialog").then((m) => ({
     default: m.PlaylistManagerDialog,
-  }))
+  })),
 );
 const AimLabSyncDialog = lazy(() =>
-  import("@/components/dialogs/AimLabSyncDialog").then((m) => ({ default: m.AimLabSyncDialog }))
+  import("@/components/dialogs/AimLabSyncDialog").then((m) => ({ default: m.AimLabSyncDialog })),
 );
 const SessionSummaryDialog = lazy(() =>
   import("@/components/dialogs/SessionSummaryDialog").then((m) => ({
     default: m.SessionSummaryDialog,
-  }))
+  })),
 );
 
-/** Verdadeiro desde a primeira vez que `open` foi true (mantém montado para a animação de saída). */
 function useEverOpened(open: boolean): boolean {
   const [ever, setEver] = useState(open);
   if (open && !ever) setEver(true);
@@ -63,7 +61,8 @@ function ViewSkeleton() {
 }
 
 function AppContent() {
-  useWindowActivityGuard();
+  const { isLive } = useLoop();
+  const { reducedMotion, animationsActive } = useWindowActivityGuard({ isLive });
   useTrayLabels();
   const { t } = useI18n();
   const { showToast } = useToast();
@@ -105,7 +104,14 @@ function AppContent() {
     testWriter: testRawaccelWriter,
   } = useSensRandomizer();
 
-  const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    if (typeof window !== "undefined") {
+      const tab = new URLSearchParams(window.location.search).get("tab");
+      if (tab === "evolution" || tab === "kovaaks") return tab;
+    }
+    return "today";
+  });
+  const [kovaaksSubTab, setKovaaksSubTab] = useState<KovaaksSubTab>("dashboard");
   const [settingsOpen, setSettingsOpen] = useState(() => {
     if (typeof window !== "undefined") {
       const p = new URLSearchParams(window.location.search).get("dialog");
@@ -129,7 +135,6 @@ function AppContent() {
     applyTheme(theme);
   }, [theme]);
 
-  // Sincroniza a meta (centro, categoria, subcategoria) dos cenários com o backend Rust
   useScenarioMetaSync({
     tasks: appData.tasks,
     baseSensCm: randomizerSettings.baseSensCm,
@@ -137,7 +142,6 @@ function AppContent() {
     centerOverrides: randomizerSettings.centerOverrides,
   });
 
-  // Notifica o backend sobre o próximo cenário esperado na playlist (só envia quando muda)
   const upcomingName = useMemo(
     () => (playlistRunner.isRunning ? playlistRunner.predictNextScenarioName() : null),
     [
@@ -146,7 +150,7 @@ function AppContent() {
       playlistRunner.sessionCountAtStart,
       playlistRunner.activePlaylist?.id,
       playlistRunner.predictNextScenarioName,
-    ]
+    ],
   );
   const reroll = Boolean(playlistRunner.isRunning);
   const lastUpcomingKeyRef = useRef<string | null>(null);
@@ -172,7 +176,7 @@ function AppContent() {
       await updateStatsPath(path);
       showToast(t("toast.pathUpdated"), "success");
     },
-    [updateStatsPath, showToast, t]
+    [updateStatsPath, showToast, t],
   );
 
   const handleReimport = useCallback(async () => {
@@ -183,7 +187,7 @@ function AppContent() {
     async (partial: Partial<AppSettings>) => {
       await updateSettings(partial);
     },
-    [updateSettings]
+    [updateSettings],
   );
 
   const summaryEver = useEverOpened(live.dialogOpen);
@@ -198,119 +202,122 @@ function AppContent() {
       activeTab={activeTab}
       onTabChange={setActiveTab}
       onOpenSettings={() => setSettingsOpen(true)}
-      tasks={appData.tasks}
-      activeTaskId={appData.activeTaskId}
-      onSelectTask={setActiveTaskId}
-      onNewScenario={() => setNewScenarioOpen(true)}
-      onOpenSessionSheet={() => setSessionSheetOpen(true)}
-      watcherActive={watcherStatus.active}
-      onToggleWatcher={toggleWatcher}
       currentTheme={theme}
       onThemeChange={setTheme}
+      animationLevel={reducedMotion ? "sutil" : "moderado"}
     >
       <Suspense fallback={<ViewSkeleton />}>
-        {activeTab === "dashboard" && <DashboardView />}
-        {activeTab === "randomizer" && <RandomizerView />}
-        {activeTab === "lab" && <LabView />}
-        {activeTab === "playlist" && (
-          <PlaylistView onOpenManager={() => setPlaylistManagerOpen(true)} />
+        {activeTab === "today" && <TodayView animationsActive={animationsActive} />}
+        {activeTab === "evolution" && <EvolutionView />}
+        {activeTab === "kovaaks" && (
+          <KovaaksView
+            subTab={kovaaksSubTab}
+            onSubTabChange={setKovaaksSubTab}
+            tasks={appData.tasks}
+            activeTaskId={appData.activeTaskId}
+            onSelectTask={setActiveTaskId}
+            onNewScenario={() => setNewScenarioOpen(true)}
+            onOpenSessionSheet={() => setSessionSheetOpen(true)}
+            onOpenPlaylistManager={() => setPlaylistManagerOpen(true)}
+            watcherActive={watcherStatus.active}
+            onToggleWatcher={toggleWatcher}
+          />
         )}
       </Suspense>
 
-      {/* Dialogs / Sheets */}
       <Suspense fallback={null}>
-      {summaryEver && (
-        <SessionSummaryDialog
-          open={live.dialogOpen}
-          onClose={live.closeSummary}
-          summary={live.summary}
-          live={live.live}
-          onEnd={live.endSession}
-        />
-      )}
-      {sheetEver && (
-        <SessionSheet
-          open={sessionSheetOpen}
-          onClose={() => setSessionSheetOpen(false)}
-          onSubmit={addManualSessions}
-          activeTask={activeTask}
-        />
-      )}
+        {summaryEver && (
+          <SessionSummaryDialog
+            open={live.dialogOpen}
+            onClose={live.closeSummary}
+            summary={live.summary}
+            live={live.live}
+            onEnd={live.endSession}
+          />
+        )}
+        {sheetEver && (
+          <SessionSheet
+            open={sessionSheetOpen}
+            onClose={() => setSessionSheetOpen(false)}
+            onSubmit={addManualSessions}
+            activeTask={activeTask}
+          />
+        )}
 
-      {settingsEver && (
-        <SettingsDialog
-          open={settingsOpen}
-          onClose={() => setSettingsOpen(false)}
-          watcherStatus={watcherStatus}
-          settingsPath={settingsPath}
-          onDetectPath={handleDetectPath}
-          onUpdatePath={handleUpdatePath}
-          onToggleWatcher={toggleWatcher}
-          onReimport={handleReimport}
-          rawaccelPath={randomizerSettings.rawaccelDir}
-          rawaccelAvailable={rawaccelAvailable}
-          onDetectRawaccel={detectRawaccelPath}
-          onUpdateRawaccelPath={async (path: string) => {
-            await saveRandomizerSettings({ ...randomizerSettings, rawaccelDir: path });
-          }}
-          onTestRawaccel={testRawaccelWriter}
-          onExport={exportData}
-          onImport={importData}
-          onLoadDemo={loadDemoData}
-          onClear={clearAllData}
-          onUpdateAppSettings={handleUpdateAppSettings}
-          onOpenAimLab={() => setAimlabOpen(true)}
-          currentTheme={theme}
-          onThemeChange={setTheme}
-        />
-      )}
+        {settingsEver && (
+          <SettingsDialog
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            watcherStatus={watcherStatus}
+            settingsPath={settingsPath}
+            onDetectPath={handleDetectPath}
+            onUpdatePath={handleUpdatePath}
+            onToggleWatcher={toggleWatcher}
+            onReimport={handleReimport}
+            rawaccelPath={randomizerSettings.rawaccelDir}
+            rawaccelAvailable={rawaccelAvailable}
+            onDetectRawaccel={detectRawaccelPath}
+            onUpdateRawaccelPath={async (path: string) => {
+              await saveRandomizerSettings({ ...randomizerSettings, rawaccelDir: path });
+            }}
+            onTestRawaccel={testRawaccelWriter}
+            onExport={exportData}
+            onImport={importData}
+            onLoadDemo={loadDemoData}
+            onClear={clearAllData}
+            onUpdateAppSettings={handleUpdateAppSettings}
+            onOpenAimLab={() => setAimlabOpen(true)}
+            currentTheme={theme}
+            onThemeChange={setTheme}
+          />
+        )}
 
-      {newScenarioEver && (
-        <NewScenarioDialog
-          open={newScenarioOpen}
-          onOpenChange={setNewScenarioOpen}
-          onCreate={createTask}
-        />
-      )}
+        {newScenarioEver && (
+          <NewScenarioDialog
+            open={newScenarioOpen}
+            onOpenChange={setNewScenarioOpen}
+            onCreate={createTask}
+          />
+        )}
 
-      {managerEver && (
-        <PlaylistManagerDialog
-          open={playlistManagerOpen}
-          onClose={() => setPlaylistManagerOpen(false)}
-          playlists={appData.playlists ?? []}
-          tasks={appData.tasks}
-          onCreatePlaylist={async (pl: Playlist) => {
-            await createPlaylist(pl.name, pl.items);
-          }}
-          onUpdatePlaylist={updatePlaylist}
-          onDeletePlaylist={deletePlaylist}
-          onStartPlaylist={(pl) => {
-            playlistRunner.start(pl);
-            setActiveTab("playlist");
-          }}
-          onSyncGames={async () => {
-            await syncGamePlaylists(true);
-          }}
-        />
-      )}
+        {managerEver && (
+          <PlaylistManagerDialog
+            open={playlistManagerOpen}
+            onClose={() => setPlaylistManagerOpen(false)}
+            playlists={appData.playlists ?? []}
+            tasks={appData.tasks}
+            onCreatePlaylist={async (pl: Playlist) => {
+              await createPlaylist(pl.name, pl.items);
+            }}
+            onUpdatePlaylist={updatePlaylist}
+            onDeletePlaylist={deletePlaylist}
+            onStartPlaylist={(pl) => {
+              playlistRunner.start(pl);
+              setActiveTab("kovaaks");
+              setKovaaksSubTab("playlist");
+            }}
+            onSyncGames={async () => {
+              await syncGamePlaylists(true);
+            }}
+          />
+        )}
 
-      {aimlabEver && (
-        <AimLabSyncDialog
-          open={aimlabOpen}
-          onClose={() => setAimlabOpen(false)}
-          onImportComplete={(stats) => {
-            showToast(
-              t("aimlab.success", {
-                total: stats.total,
-                new: stats.new,
-                skipped: stats.skipped,
-              }),
-              "success"
-            );
-          }}
-        />
-      )}
-
+        {aimlabEver && (
+          <AimLabSyncDialog
+            open={aimlabOpen}
+            onClose={() => setAimlabOpen(false)}
+            onImportComplete={(stats) => {
+              showToast(
+                t("aimlab.success", {
+                  total: stats.total,
+                  new: stats.new,
+                  skipped: stats.skipped,
+                }),
+                "success",
+              );
+            }}
+          />
+        )}
       </Suspense>
 
       <RecoveryNotice />
@@ -330,7 +337,9 @@ export default function App() {
               <TrackerWorkspaceProvider>
                 <RandomizerProvider>
                   <LiveSessionProvider>
-                    <AppContent />
+                    <LoopProvider>
+                      <AppContent />
+                    </LoopProvider>
                   </LiveSessionProvider>
                 </RandomizerProvider>
               </TrackerWorkspaceProvider>

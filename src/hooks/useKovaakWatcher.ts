@@ -105,6 +105,10 @@ export function WatcherProvider({ children }: { children: ReactNode }) {
 
         const snapshotTasks = dataStore.getSnapshot().data.tasks;
         const rawTask = snapshotTasks.find((task) => task.id === event.taskId);
+        // Short AimPro/openVaim rounds end every few seconds and already show on "Hoje":
+        // a toast, a focus question or a Windows notification would cover the trainer.
+        const trainer = rawTask?.sessions.find((s) => s.id === event.sessionId)?.game;
+        if (trainer === "aimpro" || trainer === "openvaim") return;
         const threshold = rawTask ? nextTargetFor(rawTask, snapshotTasks, trainingRef.current) : null;
 
         showToastRef.current(

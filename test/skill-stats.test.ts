@@ -7,6 +7,7 @@ import {
   theilSenSlope,
   invNormCdf,
   clamp,
+  sessionValueBias,
 } from "../src/lib/skill/stats.ts";
 
 /** PRNG determinístico (mulberry32). */
@@ -98,6 +99,42 @@ describe("invNormCdf (Acklam)", () => {
     assert.ok(Math.abs(invNormCdf(0.01) + invNormCdf(0.99)) < 1e-9);
     assert.ok(Math.abs(invNormCdf(0.001) + invNormCdf(0.999)) < 1e-9);
     assert.ok(Math.abs(invNormCdf(0.001) - -3.090232) < 1e-5);
+  });
+});
+
+describe("sessionValueBias (E of median-of-top-3)", () => {
+  it("is 0 for n < 3 (unbiased statistic) and n = 3 (median of all)", () => {
+    assert.equal(sessionValueBias(0), 0);
+    assert.equal(sessionValueBias(1), 0);
+    assert.equal(sessionValueBias(2), 0);
+    assert.equal(sessionValueBias(3), 0);
+  });
+
+  it("matches E[2nd largest of n] from numeric integration", () => {
+    const known: Array<[number, number]> = [
+      [4, 0.297011],
+      [5, 0.495019],
+      [6, 0.641755],
+      [10, 1.001357],
+      [20, 1.407604],
+      [60, 1.935162],
+    ];
+    for (const [n, e] of known) {
+      assert.ok(Math.abs(sessionValueBias(n) - e) < 1e-6, `n=${n} got ${sessionValueBias(n)} want ${e}`);
+    }
+  });
+
+  it("is increasing and finite for large n (Blom approximation)", () => {
+    // The Blom branch (n>60) sits ~0.01 below the table tail, so monotonicity
+    // is checked within the approximation branch itself.
+    let prev = sessionValueBias(61);
+    for (const n of [100, 500, 5000]) {
+      const v = sessionValueBias(n);
+      assert.ok(Number.isFinite(v) && v > prev, `n=${n} v=${v} prev=${prev}`);
+      prev = v;
+    }
+    // Blom at n=100 is close to the integrated value (~2.14).
+    assert.ok(Math.abs(sessionValueBias(100) - 2.14) < 0.05, `n=100 got ${sessionValueBias(100)}`);
   });
 });
 

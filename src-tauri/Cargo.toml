@@ -1,6 +1,6 @@
 [package]
 name = "aim-threshold-tracker"
-version = "3.1.0"
+version = "3.2.0"
 description = "Aim Threshold Tracker - Rastreador de thresholds de mira com watcher do KovaaK's"
 authors = ["Arthur"]
 edition = "2021"
@@ -26,9 +26,18 @@ chrono = "0.4"
 dirs = "6"
 rand = "0.8"
 rusqlite = { version = "0.40.2", features = ["bundled"] }
+vrfkit = { git = "https://github.com/yakisoba0728/vrfkit", rev = "adb7e600316007f72e0c14506eab48ddb4900fcc", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Media_Audio",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 panic = "abort"
@@ -36,3 +45,33 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+[profile.release.package.vrf-bitio]
+opt-level = 3
+
+[profile.release.package.vrf-container]
+opt-level = 3
+
+[profile.release.package.vrf-decode]
+opt-level = 3
+
+[profile.release.package.vrf-export]
+opt-level = 3
+
+[profile.release.package.vrf-frame]
+opt-level = 3
+
+[profile.release.package.vrf-movement]
+opt-level = 3
+
+[profile.release.package.vrf-net]
+opt-level = 3
+
+[profile.release.package.vrf-schema]
+opt-level = 3
+
+[profile.release.package.vrf-transform]
+opt-level = 3
+
+[profile.release.package.vrfkit]
+opt-level = 3

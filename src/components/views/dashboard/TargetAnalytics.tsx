@@ -19,6 +19,7 @@ const REASONS: InvalidReason[] = [
   "no_score",
   "off_center_unadjustable",
   "manual_excluded",
+  "incomplete",
 ];
 
 export function TargetAnalytics({ className }: TargetAnalyticsProps) {

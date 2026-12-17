@@ -103,7 +103,7 @@ export function DayHistoryCard({
             <CaretRight size={14} weight="bold" />
           </span>
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="font-mono font-semibold text-xs text-text-main tabular transition-colors group-hover/card:text-score">
                 {formatted}
               </span>

@@ -7,7 +7,7 @@ export function useTrayLabels(): void {
   const { lang, t } = useI18n();
 
   useEffect(() => {
-    setTrayLabels(t("tray.open"), t("tray.quit")).catch((err) => {
+    setTrayLabels(t("tray.open"), t("tray.quit"), t("tray.trainNow")).catch((err) => {
       console.warn("Falha ao atualizar rótulos da bandeja:", err);
     });
     // `t` muda junto com `lang`; a dependência de `lang` basta.

@@ -71,7 +71,7 @@ export function ScenarioSwitcher({
           <button
             type="button"
             className={cn(
-              "group liquid-pill flex h-8 items-center gap-2.5 px-3.5 rounded-full text-xs cursor-pointer select-none focus-visible:outline-none press",
+              "group liquid-pill flex h-8 min-w-0 max-w-full items-center gap-2 px-2.5 lg:px-3.5 rounded-full text-xs cursor-pointer select-none focus-visible:outline-none press",
               open && "border-glass-edge-strong",
               className
             )}
@@ -79,11 +79,11 @@ export function ScenarioSwitcher({
         }
       >
         <div className="flex items-center gap-2 min-w-0 text-left leading-tight">
-          <span className="font-semibold text-text-main max-w-[180px] sm:max-w-[220px] truncate">
+          <span className="font-semibold text-text-main max-w-[110px] lg:max-w-[160px] xl:max-w-[205px] truncate">
             {activeTask ? activeTask.name : t("task.none")}
           </span>
           {activeTask?.category && (
-            <span className="hidden lg:inline-block px-2 py-0.5 rounded-full liquid-well text-[10px] font-medium text-text-secondary truncate transition-colors group-hover:text-text-main">
+            <span className="hidden xl:inline-block px-2 py-0.5 rounded-full liquid-well text-[10px] font-medium text-text-secondary truncate transition-colors group-hover:text-text-main">
               {activeTask.category}
             </span>
           )}

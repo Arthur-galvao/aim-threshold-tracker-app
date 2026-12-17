@@ -33,7 +33,7 @@ function logScore(r: RunRef): number {
  * @param sessions sessões de treino globais (grupos); só as runs do cenário em cada grupo são usadas
  */
 export function fitSensAdjust(runs: RunRef[], sessions: RunRef[][]): SensAdjustModel {
-  const usable = runs.filter((r) => r.session.pb > 0 && r.session.sens > 0);
+  const usable = runs.filter((r) => r.session.pb > 0 && r.session.sens > 0 && r.session.runCompleted !== false);
   const window = [...usable].sort((a, b) => a.t - b.t).slice(-WINDOW);
   if (window.length === 0) return { b: 0, reliable: false, n: 0, centerFallback: 0 };
 

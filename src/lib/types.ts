@@ -7,7 +7,8 @@ export interface Session {
   sourceFile?: string;
   // --- schema v2 (Plano 03): run completa; todos opcionais ---
   datetime?: string; // ISO local YYYY-MM-DDTHH:MM:SS
-  game?: "kovaak" | "aimlab" | "manual";
+  /** Source trainer id ("kovaak" | "aimlab" | "manual" | central-aim-run trainer, e.g. "openvaim"). */
+  game?: "kovaak" | "aimlab" | "manual" | (string & {});
   fov?: number;
   shots?: number;
   hits?: number;
@@ -26,8 +27,25 @@ export interface Session {
   sensRole?: "base" | "anchor" | "random" | "off" | "unknown";
   rollCenterCm?: number;
   latticeK?: number;
-  runMode?: "measure" | "train" | "free";
+  runMode?: "measure" | "train" | "free" | "test";
   focus?: "on" | "auto" | null;
+  // --- central-aim-run v1 (optional; absent on legacy runs) ---
+  scenarioKey?: string;
+  /** false = unfinished run: stored, but excluded from targets/records/skill. */
+  runCompleted?: boolean;
+  presented?: number;
+  cleanHits?: number;
+  aimMisses?: number;
+  movementMisses?: number;
+  timeouts?: number;
+  adPresented?: number;
+  adCleanHits?: number;
+  daPresented?: number;
+  daCleanHits?: number;
+  medianReversalToShotMs?: number;
+  overlaps?: number;
+  p1Fps?: number;
+  inGameSens?: number;
 }
 
 export interface Task {
@@ -38,6 +56,9 @@ export interface Task {
   sessions: Session[];
   /** Cue de intenção do treino (Plano 07). Máx. 80 caracteres (o Rust trunca); ausente = sem cue. */
   intentCue?: string;
+  /** Trainer source for central-aim-run tasks; with `scenarioKey` forms the identity. */
+  source?: string;
+  scenarioKey?: string;
 }
 
 export type PlaylistTargetMode = "reps" | "time" | "threshold";

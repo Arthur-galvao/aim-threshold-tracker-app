@@ -177,9 +177,48 @@ describe("computeSkill: regras", () => {
     assert.equal(flat.trend, "flat");
   });
 
+  it("PB exclui runs nao concluidas (runCompleted=false), mesmo com score maior", () => {
+    const rs = [
+      makeRun("t", T0, 5000, 30, { sensRole: "base", runCompleted: false }),
+      makeRun("t", T0 + 6 * MIN, 1000, 30, { sensRole: "base" }),
+      makeRun("t", T0 + 12 * MIN, 1000, 30, { sensRole: "base" }),
+      makeRun("t", T0 + 18 * MIN, 1000, 30, { sensRole: "base" }),
+    ];
+    assert.equal(run("t", rs, T0 + DAY).pb, 1000);
+  });
+
   it("PB e sempre o maximo bruto, inclusive de runs invalidas", () => {
     const rs = [5000, 1000, 1000, 1000].map((pb, i) => makeRun("t", T0 + i * 6 * MIN, pb, SENS, { sensRole: "base" }));
     assert.equal(run("t", rs, T0 + DAY).pb, 5000);
+  });
+
+  it("session-value debias: long-run hit rate near successProb for n=5 valid runs/session", () => {
+    // Seeded simulation: stable skill, sigma 0.06, successProb 0.6 (plannedRuns 5).
+    // Warmup is disabled so every generated run is a valid run (n = runsPerSession).
+    // Sessions are 0.1 day apart so the rust discount (~0) does not move the target.
+    // The first 20 sessions of each seed are burn-in (mu/sigma settling).
+    const noWarmup = { ...DEFAULT_VALIDITY, warmupRunsPerScenario: 0, sessionWarmupMinutes: 0 };
+    const hitRateFor = (runsPerSession: number): number => {
+      let hits = 0;
+      let total = 0;
+      for (const seed of [101, 102, 103, 104, 105, 106]) {
+        const all = simulate("t", { sessions: 200, runsPerSession, sigma: 0.06, seed, muAt: () => BASE, gapDays: 0.1 });
+        const sum = computeSkill(taskOf("t"), all, { validity: noWarmup, target: { ...DEFAULT_TARGET, successProb: 0.6 } }, T0 + 201 * DAY);
+        const scored = sum.points.filter((p) => p.hit !== null).slice(20);
+        hits += scored.filter((p) => p.hit).length;
+        total += scored.length;
+      }
+      return hits / total;
+    };
+    const r5 = hitRateFor(5);
+    const r3 = hitRateFor(3);
+    const r10 = hitRateFor(10);
+    assert.ok(r5 >= 0.55 && r5 <= 0.65, `n=5 hit rate ${r5} outside [0.55, 0.65]`);
+    // The target assumes plannedRuns=5 max draws, so other n differ by construction:
+    // n=3 has fewer chances than planned, n=10 has more.
+    assert.ok(r3 >= 0.42 && r3 <= 0.58, `n=3 hit rate ${r3} outside [0.42, 0.58]`);
+    assert.ok(r3 < r5 && r5 < r10, `expected r3<r5<r10, got ${r3}, ${r5}, ${r10}`);
+    assert.ok(r10 >= 0.75 && r10 <= 0.90, `n=10 hit rate ${r10} outside [0.75, 0.90]`);
   });
 
   it("difficultyHint: acerto constante vira too_easy", () => {

@@ -74,7 +74,7 @@ export function buildRunPoints(
           originalIdx,
         };
       })
-      .filter((item) => item.cm >= 5 && item.sess.pb > 0);
+      .filter((item) => item.cm >= 5 && item.sess.pb > 0 && item.sess.runCompleted !== false);
 
     if (eligible.length === 0) continue;
 

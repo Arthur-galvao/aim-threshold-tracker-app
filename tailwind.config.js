@@ -61,5 +61,6 @@ export default {
       },
     },
   },
-  plugins: [],
+  // "short:" = a low window, such as a TV at 150% scale.
+  plugins: [({ addVariant }) => addVariant("short", "@media (max-height: 690px)")],
 };

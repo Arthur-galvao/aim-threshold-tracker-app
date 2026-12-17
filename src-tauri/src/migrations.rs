@@ -278,9 +278,21 @@ pub fn dedupe_tasks_by_name(data: &mut AppData) -> bool {
     let mut id_redirects: HashMap<String, String> = HashMap::new();
 
     for task in data.tasks.drain(..) {
+        // Never merge across scenario identities: legacy (no key) tasks merge
+        // by name as before; central-aim-run tasks only with the same
+        // (source, scenarioKey).
+        let identity_compatible = |existing: &crate::model::Task| -> bool {
+            match (&existing.scenario_key, &task.scenario_key) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    a == b && existing.source == task.source
+                }
+                _ => false,
+            }
+        };
         if let Some(existing) = deduplicated
             .iter_mut()
-            .find(|t| t.name.eq_ignore_ascii_case(&task.name))
+            .find(|t| t.name.eq_ignore_ascii_case(&task.name) && identity_compatible(t))
         {
             id_redirects.insert(task.id, existing.id.clone());
             for sess in task.sessions {
@@ -344,7 +356,7 @@ mod tests {
     }
 
     fn task(id: &str, name: &str, sessions: Vec<Session>) -> Task {
-        Task { id: id.into(), name: name.into(), category: "c".into(), subcategory: "s".into(), sessions, intent_cue: None }
+        Task { id: id.into(), name: name.into(), category: "c".into(), subcategory: "s".into(), sessions, intent_cue: None, source: None, scenario_key: None }
     }
 
     fn v1(tasks: Vec<Task>) -> AppData {
